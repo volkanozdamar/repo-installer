@@ -166,12 +166,16 @@ jobs:
           path: release-artifacts
           merge-multiple: true
 
-      - name: Generate SHA256 checksums
+      - name: Flatten artifacts and generate SHA256 checksums
         shell: bash
         run: |
-          cd release-artifacts
-          sha256sum * > SHA256SUMS.txt
-          ls -lh
+          set -euo pipefail
+          mkdir -p release-files
+          find release-artifacts -type f -exec mv -t release-files {} +
+          (cd release-files && sha256sum * > ../SHA256SUMS.txt)
+          mv SHA256SUMS.txt release-files/SHA256SUMS.txt
+          ls -lh release-files
+          cat release-files/SHA256SUMS.txt
 
       - name: Create or update GitHub Release
         shell: bash
@@ -182,9 +186,9 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-artifacts/* --clobber
+            gh release upload "$TAG" release-files/* --clobber
           else
-            gh release create "$TAG" release-artifacts/* \
+            gh release create "$TAG" release-files/* \
               --target "$GITHUB_SHA" \
               --title "Release Installer $TAG" \
               --generate-notes

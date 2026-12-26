@@ -1,0 +1,109 @@
+# Release Installer (Kotlin Multiplatform)
+
+GitHub ve GitLab repolarının **son release**'lerini kontrol eden; mevcut işletim sistemi ve işlemci mimarisine uygun `.dmg` (macOS), `.exe` (Windows) veya `.AppImage` (Linux) paketini otomatik indirip kuran, zaten kurulu olan uygulamalar için yeni sürüm varsa kullanıcıya onay sorarak güncelleyen **Kotlin Multiplatform (KMP)** CLI uygulaması.
+
+## Özellikler
+
+- **Sadece Kotlin Multiplatform**: `jvm`, `macosArm64`, `macosX64`, `linuxX64` ve `mingwX64` hedeflerini destekler.
+- **GitHub & GitLab Desteği**:
+  - `https://github.com/owner/repo`, `github:owner/repo`, `owner/repo`
+  - `https://gitlab.com/group/subgroup/repo`, `gitlab:group/repo` ve self-hosted GitLab sunucuları (`https://gitlab.sirket.com/ekip/app`)
+- **Liste Yönetimi**:
+  - Listeye repo ekleme (`add`), listeden çıkarma (`remove`), listeleme (`list`), `.txt` / `.json` dosyasından toplu içe aktarma (`import`) ve etkileşimli menü (`menu`).
+- **Akıllı İşletim Sistemi & Mimari Eşleştirme**:
+  - macOS → `.dmg` (`hdiutil` ile bağlar, `.app` paketini `/Applications` veya `~/Applications` içine `ditto` ile kurar, temizler)
+  - Windows → `.exe` (kurulum sihirbazını çalıştırır veya portable `.exe`'yi yerleştirir)
+  - Linux → `.AppImage` (`~/Applications/` içine kopyalar, `chmod +x`, `~/.local/bin` sembolik bağı ve `.desktop` kısayolu oluşturur)
+  - İşlemci mimarisine (`arm64` / `x86_64` / `universal`) göre en doğru paketi seçer; `.sha256`, `.sig`, `.zsync` ve uninstaller dosyalarını eler.
+- **Güncelleme Kontrolü**:
+  - Kurulu uygulamalar `~/.release-installer/state.json` (Windows'ta `%LOCALAPPDATA%\ReleaseInstaller\state.json`) içinde izlenir ve diskteki varlığı doğrulanır.
+  - Yeni sürüm tespit edildiğinde kullanıcıya `"<uygulama>" güncellensin mi? (eski -> yeni) [e/H]` diye sorar.
+
+## Derleme ve Test
+
+```bash
+# Testleri çalıştır (JVM + macOS native)
+./gradlew jvmTest macosArm64Test
+
+# JVM üzerinden doğrudan çalıştır
+./gradlew runJvm
+./gradlew runJvm -PappArgs="check --dry-run"
+
+# Native binary üret (hedef platforma göre)
+./gradlew linkReleaseExecutableMacosArm64   # macOS Apple Silicon
+./gradlew linkReleaseExecutableMacosX64     # macOS Intel
+./gradlew linkReleaseExecutableLinuxX64     # Linux x86_64
+./gradlew linkReleaseExecutableMingwX64     # Windows x86_64
+# Örnek çıktı: build/bin/macosArm64/releaseExecutable/release-installer.kexe
+
+# Çalıştırılabilir JVM Fat JAR üret
+./gradlew jvmFatJar
+# Çıktı: build/libs/release-installer-1.0.0-all.jar
+java -jar build/libs/release-installer-1.0.0-all.jar
+```
+
+## Kullanım
+
+```bash
+# Etkileşimli menüyü başlat
+./build/bin/macosArm64/releaseExecutable/release-installer.kexe
+
+# Yardım mesajını göster
+release-installer help
+
+# Listeye repo ekle
+release-installer add https://github.com/obsidianmd/obsidian-releases
+release-installer add https://gitlab.com/group/project --name "My App" --pattern arm64
+
+# Listeyi görüntüle
+release-installer list
+
+# Listeden çıkar (sıra numarası, ad, id veya URL ile; tümü için --all)
+release-installer remove 1
+release-installer remove --all
+
+# Dosyadan liste içe aktar (.txt veya .json)
+release-installer import repos.example.txt
+
+# Son release'leri kontrol et, eksik olanı kur, kurulu olan için güncelleme sor
+release-installer check
+
+# Güncelleme onaylarını sormadan otomatik kabul et
+release-installer check --yes
+
+# Kayıtlı liste yerine tek seferlik bir liste dosyasıyla çalıştır
+release-installer check --list repos.example.txt
+
+# İndirmeden sadece kontrol et (dry-run)
+release-installer check --dry-run
+
+# Özel ayar/veri dizini ile çalıştır (varsayılan: ~/.release-installer)
+release-installer --config /ozel/dizin check
+```
+
+### İsteğe Bağlı Ortam Değişkenleri
+
+- `GITHUB_TOKEN`: GitHub API rate limitini artırmak veya özel repolara erişmek için.
+- `GITLAB_TOKEN`: GitLab özel repolarına erişmek için.
+
+## Proje Yapısı
+
+```text
+src/
+├── commonMain/kotlin/com/installer/
+│   ├── cli/         # CLI komutları ve etkileşimli menü
+│   ├── installer/   # OS bazlı paket kurucu (.dmg, .exe, .AppImage)
+│   ├── matcher/     # OS ve CPU mimarisine göre asset eşleştirme
+│   ├── model/       # Veri modelleri
+│   ├── network/     # GitHub & GitLab release API istemcisi (Ktor)
+│   ├── parser/      # Repo URL / liste dosyası ayrıştırıcı
+│   ├── platform/    # Platform bağımsız expect tanımları
+│   ├── service/     # Sürüm kontrolü ve kurulum/güncelleme akışı
+│   ├── storage/     # Repo listesi ve kurulu uygulama durumu yönetimi
+│   └── version/     # SemVer / sürüm karşılaştırma
+├── jvmMain/         # JVM platform implementasyonu
+├── macosMain/       # macOS platform implementasyonu
+├── linuxMain/       # Linux platform implementasyonu
+├── mingwMain/       # Windows platform implementasyonu
+└── commonTest/      # Birim ve CLI testleri
+```

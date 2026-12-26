@@ -1,0 +1,7 @@
+# Örnek Repo Listesi (GitHub & GitLab)
+# Boş satırlar ve '#' ile başlayan yorumlar yok sayılır.
+# İsteğe bağlı olarak '|' sonrası dosya adı filtresi (desen/regex) verebilirsiniz.
+
+https://github.com/obsidianmd/obsidian-releases
+https://github.com/keepassxreboot/keepassxc
+# https://gitlab.com/group/project | arm64

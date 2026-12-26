@@ -228,8 +228,12 @@ class DefaultPackageInstaller(
             )
         }
 
-        // Run Windows installer and wait until completion
-        val execResult = commandRunner(listOf("cmd", "/c", "start", "/wait", "", downloadedFilePath))
+        // Run Windows installer and wait until completion (handles spaces and UAC elevation cleanly)
+        val psEscapedPath = downloadedFilePath.replace("'", "''")
+        val psScript =
+            "\$p = Start-Process -FilePath '$psEscapedPath' -Wait -PassThru; " +
+                "if (\$null -eq \$p) { exit 1 } else { exit \$p.ExitCode }"
+        val execResult = commandRunner(listOf("powershell", "-NoProfile", "-Command", psScript))
         if (!execResult.isSuccess) {
             return InstallOutcome.Failure(
                 "Windows kurulum dosyası başarısız oldu (kod ${execResult.exitCode}): ${execResult.stderr}",

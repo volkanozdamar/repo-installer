@@ -18,6 +18,9 @@ import platform.posix._popen
 import platform.posix.fgets
 import platform.posix.getenv
 import platform.posix.time
+import platform.windows.CP_UTF8
+import platform.windows.SetConsoleCP
+import platform.windows.SetConsoleOutputCP
 import kotlin.native.CpuArchitecture
 import kotlin.native.Platform
 
@@ -55,7 +58,8 @@ actual fun runCommand(command: List<String>): CommandResult {
     if (command.isEmpty()) {
         return CommandResult(exitCode = -1, stdout = "", stderr = "Boş komut")
     }
-    val cmdLine = command.joinToString(" ") { windowsQuote(it) } + " 2>&1"
+    val rawCmdLine = command.joinToString(" ") { windowsQuote(it) } + " 2>&1"
+    val cmdLine = if (rawCmdLine.startsWith("\"")) "\"$rawCmdLine\"" else rawCmdLine
     val pipe = _popen(cmdLine, "r")
         ?: return CommandResult(exitCode = -1, stdout = "", stderr = "Komut başlatılamadı: ${command.first()}")
 
@@ -81,6 +85,8 @@ actual fun makeExecutable(path: String): Boolean = true
 actual fun readLineFromStdin(): String? = readlnOrNull()
 
 actual fun runBlockingMain(block: suspend () -> Unit) {
+    SetConsoleOutputCP(CP_UTF8.toUInt())
+    SetConsoleCP(CP_UTF8.toUInt())
     runBlocking { block() }
 }
 

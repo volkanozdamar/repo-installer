@@ -33,6 +33,9 @@ Her `main` güncellemesi veya `v*` etiketi (tag) sonrası [GitHub Releases](http
 - **Windows (x64):**
   - **Kurulum Sihirbazı:** `release-installer-<sürüm>-windows-x64-setup.exe` (Başlat Menüsü kısayolu ve otomatik `PATH` entegrasyonu ile kurar).
   - **Portable:** `release-installer-<sürüm>-windows-x64-portable.exe` (kurulum gerektirmeden doğrudan çalışır).
+- **Linux (x64):**
+  - **AppImage:** `release-installer-<sürüm>-linux-x64.AppImage` (`chmod +x` yapıp doğrudan çalıştırabilirsiniz).
+  - **Arşiv (CLI):** `release-installer-<sürüm>-linux-x64.tar.gz` (içindeki `release-installer` ikilisini `/usr/local/bin` altına çıkarıp kullanabilirsiniz; sistemde `libcurl4` gerektirir).
 - **JVM (Platform bağımsız):** `release-installer-<sürüm>-all.jar`
 
 ## Derleme, Paketleme ve Test
@@ -50,6 +53,10 @@ Her `main` güncellemesi veya `v*` etiketi (tag) sonrası [GitHub Releases](http
 
 # Windows Inno Setup kurulum sihirbazı .exe üret (Windows + Inno Setup 6 üzerinde)
 ./gradlew packageWindowsSetupExe
+
+# Linux x64 paketleri üret (Linux + libcurl4-openssl-dev üzerinde)
+./gradlew packageLinuxX64TarGz
+./gradlew packageLinuxX64AppImage
 
 # JVM üzerinden doğrudan çalıştır
 ./gradlew runJvm

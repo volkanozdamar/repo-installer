@@ -86,7 +86,7 @@ kotlin {
         }
 
         linuxMain.dependencies {
-            implementation("io.ktor:ktor-client-cio:$ktorVersion")
+            implementation("io.ktor:ktor-client-curl:$ktorVersion")
         }
 
         mingwMain.dependencies {
@@ -198,5 +198,43 @@ tasks.register<Exec>("packageWindowsSetupExe") {
         binaryFile.get().asFile.absolutePath,
         "-OutputDir",
         outputDir.get().asFile.absolutePath,
+    )
+}
+
+tasks.register<Tar>("packageLinuxX64TarGz") {
+    group = "distribution"
+    description = "Package standalone Linux x64 .tar.gz archive"
+    dependsOn("linkReleaseExecutableLinuxX64")
+    val appVersion = project.version.toString()
+    archiveBaseName.set("release-installer")
+    archiveVersion.set(appVersion)
+    archiveClassifier.set("linux-x64")
+    archiveExtension.set("tar.gz")
+    compression = Compression.GZIP
+    destinationDirectory.set(layout.buildDirectory.dir("dist"))
+    from(layout.buildDirectory.file("bin/linuxX64/releaseExecutable/release-installer.kexe")) {
+        rename { "release-installer" }
+        filePermissions {
+            unix("755")
+        }
+    }
+}
+
+tasks.register<Exec>("packageLinuxX64AppImage") {
+    group = "distribution"
+    description = "Build Linux x64 .AppImage package (runs on Linux with appimagetool)"
+    dependsOn("linkReleaseExecutableLinuxX64")
+    val appVersion = project.version.toString()
+    val binaryFile = layout.buildDirectory.file("bin/linuxX64/releaseExecutable/release-installer.kexe")
+    val outputAppImage = layout.buildDirectory.file("dist/release-installer-$appVersion-linux-x64.AppImage")
+    inputs.file(binaryFile)
+    inputs.file(layout.projectDirectory.file("packaging/linux/package-appimage.sh"))
+    outputs.file(outputAppImage)
+    commandLine(
+        "bash",
+        layout.projectDirectory.file("packaging/linux/package-appimage.sh").asFile.absolutePath,
+        appVersion,
+        binaryFile.get().asFile.absolutePath,
+        outputAppImage.get().asFile.absolutePath,
     )
 }

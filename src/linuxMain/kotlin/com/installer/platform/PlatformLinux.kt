@@ -8,7 +8,7 @@ import com.installer.model.PlatformOs
 import com.installer.model.SystemEnvironment
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
-import io.ktor.client.engine.cio.CIO
+import io.ktor.client.engine.curl.Curl
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.memScoped
@@ -27,7 +27,7 @@ import kotlin.native.CpuArchitecture
 import kotlin.native.Platform
 
 actual fun createPlatformHttpClient(block: HttpClientConfig<*>.() -> Unit): HttpClient {
-    return HttpClient(CIO, block)
+    return HttpClient(Curl, block)
 }
 
 actual fun detectSystemEnvironment(): SystemEnvironment {

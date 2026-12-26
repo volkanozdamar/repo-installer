@@ -173,4 +173,110 @@ class ReleaseManagerAndCliTest {
             FileOps.deleteRecursively(baseTemp)
         }
     }
+
+    @Test
+    fun exportAndImportRoundTripAcrossJsonTxtModesAndMenu() = runTest {
+        val baseTemp = FileOps.joinPath(
+            detectSystemEnvironment().tempDir,
+            "release-installer-io-test-${currentTimeMillis()}",
+        )
+        val configDir1 = FileOps.joinPath(baseTemp, "config1")
+        val configDir2 = FileOps.joinPath(baseTemp, "config2")
+        val tempDir = FileOps.joinPath(baseTemp, "tmp")
+        val jsonExportPath = FileOps.joinPath(baseTemp, "exports", "repos.json")
+        val txtExportPath = FileOps.joinPath(baseTemp, "exports", "repos.txt")
+
+        try {
+            val env1 = SystemEnvironment(
+                os = PlatformOs.MACOS,
+                arch = CpuArch.ARM64,
+                homeDir = baseTemp,
+                configDir = configDir1,
+                tempDir = tempDir,
+            )
+            val env2 = env1.copy(configDir = configDir2)
+            val fakeClient = FakeReleaseClient(mutableMapOf())
+            val fakeInstaller = FakeInstaller(FileOps.joinPath(baseTemp, "apps"))
+
+            val io1 = FakeConsole()
+            val cli1 = CliApp(env = env1, io = io1, releaseClientFactory = { fakeClient }, installer = fakeInstaller)
+
+            // Exporting when empty reports message and does not create file
+            cli1.run(arrayOf("export", jsonExportPath))
+            assertTrue(io1.output.toString().contains("Kayıtlı repo yok"))
+            assertTrue(!FileOps.exists(jsonExportPath))
+
+            // Add repos with custom name and pattern
+            cli1.run(arrayOf("add", "https://github.com/acme/app1", "--name", "Acme One", "--pattern", "arm64"))
+            cli1.run(arrayOf("add", "https://gitlab.com/team/app2"))
+
+            // Export as JSON and TXT
+            cli1.run(arrayOf("export", jsonExportPath))
+            cli1.run(arrayOf("export", txtExportPath))
+            assertTrue(FileOps.exists(jsonExportPath))
+            assertTrue(FileOps.exists(txtExportPath))
+
+            // Export to stdout ('-') with explicit --format txt
+            val stdoutIo = FakeConsole()
+            val cliStdout = CliApp(env = env1, io = stdoutIo, releaseClientFactory = { fakeClient }, installer = fakeInstaller)
+            cliStdout.run(arrayOf("export", "-", "--format", "txt"))
+            assertTrue(stdoutIo.output.toString().contains("https://github.com/acme/app1 | arm64 | Acme One"))
+            assertTrue(stdoutIo.output.toString().contains("https://gitlab.com/team/app2"))
+
+            // Import JSON into fresh config2
+            val io2 = FakeConsole()
+            val cli2 = CliApp(env = env2, io = io2, releaseClientFactory = { fakeClient }, installer = fakeInstaller)
+            cli2.run(arrayOf("import", jsonExportPath))
+            val storage1 = StorageRepository(configDir1)
+            val storage2 = StorageRepository(configDir2)
+            assertEquals(storage1.loadRepos(), storage2.loadRepos())
+
+            // Modify app1 in a new TXT file and test --update vs default merge
+            val updatedTxtPath = FileOps.joinPath(baseTemp, "exports", "updated.txt")
+            FileOps.writeText(
+                updatedTxtPath,
+                """
+                https://github.com/acme/app1 | universal | Acme Renamed
+                https://github.com/acme/app3
+                """.trimIndent(),
+            )
+            // Default merge keeps existing app1 unchanged and adds app3
+            cli2.run(arrayOf("import", updatedTxtPath))
+            assertEquals(3, storage2.loadRepos().size)
+            assertEquals("Acme One", storage2.loadRepos().first { it.id == "github:acme/app1" }.displayName)
+
+            // --update updates existing app1 metadata
+            cli2.run(arrayOf("import", updatedTxtPath, "--update"))
+            assertEquals(3, storage2.loadRepos().size)
+            val updatedApp1 = storage2.loadRepos().first { it.id == "github:acme/app1" }
+            assertEquals("Acme Renamed", updatedApp1.displayName)
+            assertEquals("universal", updatedApp1.assetPattern)
+
+            // --replace replaces entire saved list with TXT export (back to 2 original entries)
+            cli2.run(arrayOf("import", txtExportPath, "--replace"))
+            assertEquals(storage1.loadRepos(), storage2.loadRepos())
+
+            // Interactive menu: option 5 (export) and option 4 (import --replace)
+            val menuExportPath = FileOps.joinPath(baseTemp, "exports", "menu-export.json")
+            val menuIo = FakeConsole(
+                ArrayDeque(
+                    listOf(
+                        "5",
+                        menuExportPath,
+                        "4",
+                        updatedTxtPath,
+                        "3",
+                        "0",
+                    ),
+                ),
+            )
+            val menuCli = CliApp(env = env2, io = menuIo, releaseClientFactory = { fakeClient }, installer = fakeInstaller)
+            menuCli.run(arrayOf("menu"))
+            assertTrue(FileOps.exists(menuExportPath))
+            assertEquals(2, storage2.loadRepos().size)
+            assertEquals(listOf("github:acme/app1", "github:acme/app3"), storage2.loadRepos().map { it.id })
+        } finally {
+            FileOps.deleteRecursively(baseTemp)
+        }
+    }
 }

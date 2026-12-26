@@ -68,4 +68,45 @@ class RepoParserTest {
         assertEquals(2, jsonRepos.size)
         assertTrue(jsonErrors.isEmpty())
     }
+
+    @Test
+    fun formatsAndRoundTripsJsonAndTxtLists() {
+        val original = listOf(
+            RepoParser.parse("https://github.com/obsidianmd/obsidian-releases").getOrThrow(),
+            RepoParser.parse("https://github.com/keepassxreboot/keepassxc", assetPattern = "arm64").getOrThrow(),
+            RepoParser.parse(
+                "https://gitlab.company.internal/team/sub/client",
+                customName = "Company Client",
+                assetPattern = "universal",
+            ).getOrThrow(),
+            RepoParser.parse("https://gitlab.com/group/tool", customName = "My Tool").getOrThrow(),
+        )
+
+        // JSON round-trip
+        val jsonText = RepoParser.formatListContent(original, RepoListFormat.JSON)
+        val (fromJson, jsonErrors) = RepoParser.parseListContent(jsonText)
+        assertTrue(jsonErrors.isEmpty())
+        assertEquals(original, fromJson)
+
+        // TXT round-trip (preserves URL, assetPattern, and custom displayName)
+        val txtText = RepoParser.formatListContent(original, RepoListFormat.TXT)
+        val (fromTxt, txtErrors) = RepoParser.parseListContent(txtText)
+        assertTrue(txtErrors.isEmpty())
+        assertEquals(original, fromTxt)
+
+        // Invalid JSON reports a clean error instead of per-line garbage
+        val (badRepos, badErrors) = RepoParser.parseListContent("{ invalid json }")
+        assertTrue(badRepos.isEmpty())
+        assertEquals(1, badErrors.size)
+    }
+
+    @Test
+    fun infersAndParsesListFormats() {
+        assertEquals(RepoListFormat.JSON, RepoListFormat.inferFromPath("backup.json"))
+        assertEquals(RepoListFormat.TXT, RepoListFormat.inferFromPath("repos.TXT"))
+        assertEquals(RepoListFormat.JSON, RepoListFormat.inferFromPath("-"))
+        assertEquals(RepoListFormat.JSON, RepoListFormat.parseOrNull("JSON"))
+        assertEquals(RepoListFormat.TXT, RepoListFormat.parseOrNull("txt"))
+        assertEquals(null, RepoListFormat.parseOrNull("yaml"))
+    }
 }

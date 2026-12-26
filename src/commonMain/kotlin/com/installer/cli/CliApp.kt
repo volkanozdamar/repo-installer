@@ -6,6 +6,7 @@ import com.installer.model.RepoEntry
 import com.installer.model.SystemEnvironment
 import com.installer.network.KtorReleaseClient
 import com.installer.network.ReleaseApiClient
+import com.installer.parser.RepoListFormat
 import com.installer.parser.RepoParser
 import com.installer.platform.detectSystemEnvironment
 import com.installer.platform.readLineFromStdin
@@ -13,6 +14,7 @@ import com.installer.service.ConsoleIO
 import com.installer.service.ReleaseManager
 import com.installer.storage.AddRepoResult
 import com.installer.storage.FileOps
+import com.installer.storage.ImportMode
 import com.installer.storage.RemoveRepoResult
 import com.installer.storage.StorageRepository
 
@@ -61,6 +63,7 @@ class CliApp(
             "add" -> handleAdd(storage, rest)
             "remove", "rm", "del", "delete" -> handleRemove(storage, rest)
             "import" -> handleImport(storage, rest)
+            "export" -> handleExport(storage, rest)
             "check", "sync", "run", "install", "update" -> handleCheck(storage, effectiveEnv, rest)
             "menu", "interactive" -> runInteractiveMenu(storage, effectiveEnv)
             else -> {
@@ -181,9 +184,39 @@ class CliApp(
     }
 
     private fun handleImport(storage: StorageRepository, args: List<String>) {
-        val filePath = args.firstOrNull()
+        var filePath: String? = null
+        var replace = false
+        var update = false
+
+        var i = 0
+        while (i < args.size) {
+            when (args[i]) {
+                "--replace", "-r" -> {
+                    replace = true
+                    i++
+                }
+
+                "--update", "-u" -> {
+                    update = true
+                    i++
+                }
+
+                else -> {
+                    if (filePath == null) {
+                        filePath = args[i]
+                    }
+                    i++
+                }
+            }
+        }
+
         if (filePath.isNullOrBlank()) {
-            io.println("Kullanım: release-installer import <dosya-yolu>")
+            io.println("Kullanım: release-installer import <dosya-yolu> [--update | --replace]")
+            return
+        }
+
+        if (replace && update) {
+            io.println("✗ Hata: --replace ve --update birlikte kullanılamaz.")
             return
         }
 
@@ -198,21 +231,103 @@ class CliApp(
         }
 
         val (entries, errors) = RepoParser.parseListContent(content)
-        var added = 0
-        var existed = 0
-        for (entry in entries) {
-            when (storage.addRepo(entry)) {
-                is AddRepoResult.Added -> added++
-                is AddRepoResult.Updated -> added++
-                is AddRepoResult.AlreadyExists -> existed++
+        if (entries.isEmpty()) {
+            io.println("⚠ Dosyada içe aktarılacak geçerli repo bulunamadı.")
+            if (errors.isNotEmpty()) {
+                io.println("⚠ Hatalı satırlar:")
+                errors.forEach { io.println("  - $it") }
             }
+            return
         }
 
-        io.println("✓ İçe aktarma tamamlandı: $added yeni repo eklendi, $existed zaten listedeydi.")
+        val mode = when {
+            replace -> ImportMode.REPLACE
+            update -> ImportMode.UPDATE
+            else -> ImportMode.MERGE
+        }
+        val result = storage.importRepos(entries, mode)
+
+        when (mode) {
+            ImportMode.REPLACE ->
+                io.println("✓ Liste değiştirildi: ${result.totalAfterImport} repo içe aktarıldı.")
+
+            ImportMode.UPDATE ->
+                io.println("✓ İçe aktarma tamamlandı: ${result.added} yeni eklendi, ${result.updated} güncellendi (toplam: ${result.totalAfterImport}).")
+
+            ImportMode.MERGE ->
+                io.println("✓ İçe aktarma tamamlandı: ${result.added} yeni repo eklendi, ${result.existed} zaten listedeydi (toplam: ${result.totalAfterImport}).")
+        }
+
         if (errors.isNotEmpty()) {
             io.println("⚠ Hatalı satırlar:")
             errors.forEach { io.println("  - $it") }
         }
+    }
+
+    private fun handleExport(storage: StorageRepository, args: List<String>) {
+        var filePath: String? = null
+        var formatArg: String? = null
+
+        var i = 0
+        while (i < args.size) {
+            when (args[i]) {
+                "--format", "-f" -> {
+                    formatArg = args.getOrNull(i + 1)
+                    if (formatArg == null) {
+                        io.println("✗ Hata: --format seçeneği bir değer gerektirir (json veya txt).")
+                        return
+                    }
+                    i += 2
+                }
+
+                else -> {
+                    if (filePath == null) {
+                        filePath = args[i]
+                    }
+                    i++
+                }
+            }
+        }
+
+        if (filePath.isNullOrBlank()) {
+            io.println("Kullanım: release-installer export <dosya-yolu | -> [--format json|txt]")
+            io.println("Örnek:    release-installer export repos-backup.json")
+            io.println("Örnek:    release-installer export repos.txt")
+            io.println("Örnek:    release-installer export - --format txt")
+            return
+        }
+
+        val format = if (formatArg != null) {
+            RepoListFormat.parseOrNull(formatArg) ?: run {
+                io.println("✗ Geçersiz format: '$formatArg'. Desteklenen formatlar: json, txt")
+                return
+            }
+        } else {
+            RepoListFormat.inferFromPath(filePath)
+        }
+
+        val repos = storage.loadRepos()
+        if (repos.isEmpty()) {
+            io.println("Kayıtlı repo yok. Dışa aktarılacak öğe bulunamadı.")
+            return
+        }
+
+        val content = RepoParser.formatListContent(repos, format)
+        if (filePath == "-") {
+            io.print(content)
+            return
+        }
+
+        runCatching {
+            FileOps.writeText(filePath, content)
+        }.fold(
+            onSuccess = {
+                io.println("✓ ${repos.size} repo dışa aktarıldı (${format.name.lowercase()}): $filePath")
+            },
+            onFailure = { err ->
+                io.println("✗ Dosyaya yazılamadı ('$filePath'): ${err.message}")
+            },
+        )
     }
 
     private suspend fun handleCheck(
@@ -296,9 +411,10 @@ class CliApp(
             io.println("  1) Repo listesini görüntüle")
             io.println("  2) Listeye repo ekle (GitHub / GitLab)")
             io.println("  3) Listeden repo çıkar")
-            io.println("  4) Dosyadan repo listesi içe aktar (.txt / .json)")
-            io.println("  5) Son release'leri kontrol et — Kur / Güncelle")
-            io.println("  6) Deneme kontrolü yap (dry-run)")
+            io.println("  4) Repo listesini içe aktar (.txt / .json)")
+            io.println("  5) Repo listesini dışa aktar (.txt / .json)")
+            io.println("  6) Son release'leri kontrol et — Kur / Güncelle")
+            io.println("  7) Deneme kontrolü yap (dry-run)")
             io.println("  0) Çıkış")
             io.print("Seçiminiz: ")
 
@@ -344,16 +460,40 @@ class CliApp(
                 }
 
                 "4" -> {
-                    io.print("Liste dosyasının yolu (.txt veya .json): ")
+                    io.print("İçe aktarılacak liste dosyasının yolu (.txt veya .json): ")
                     val path = io.readLine()?.trim().orEmpty()
                     if (path.isNotBlank()) {
-                        handleImport(storage, listOf(path))
+                        io.print("Mod [1: Birleştir (varsayılan), 2: Mevcutları güncelle, 3: Listeyi değiştir]: ")
+                        val modeChoice = io.readLine()?.trim().orEmpty()
+                        val importArgs = buildList {
+                            add(path)
+                            when (modeChoice) {
+                                "2" -> add("--update")
+                                "3" -> add("--replace")
+                            }
+                        }
+                        handleImport(storage, importArgs)
                     }
                 }
 
-                "5" -> handleCheck(storage, effectiveEnv, emptyList())
+                "5" -> {
+                    io.print("Dışa aktarılacak dosya yolu (örn: repos.json, repos.txt veya '-' ile ekrana): ")
+                    val path = io.readLine()?.trim().orEmpty()
+                    if (path.isNotBlank()) {
+                        if (path == "-") {
+                            io.print("Format [json / txt] (varsayılan json): ")
+                            val fmt = io.readLine()?.trim()?.takeIf { it.isNotBlank() }
+                            val exportArgs = if (fmt != null) listOf(path, "--format", fmt) else listOf(path)
+                            handleExport(storage, exportArgs)
+                        } else {
+                            handleExport(storage, listOf(path))
+                        }
+                    }
+                }
 
-                "6" -> handleCheck(storage, effectiveEnv, listOf("--dry-run"))
+                "6" -> handleCheck(storage, effectiveEnv, emptyList())
+
+                "7" -> handleCheck(storage, effectiveEnv, listOf("--dry-run"))
 
                 "0", "q", "exit", "quit" -> {
                     io.println("Çıkış yapılıyor.")
@@ -378,9 +518,20 @@ class CliApp(
               release-installer add <repo> [--name N] [--pattern P]
                                                              Listeye GitHub veya GitLab reposu ekler
               release-installer remove <no|id|url|ad>        Listeden repo çıkarır (--all ile tümünü siler)
-              release-installer import <dosya>               .txt veya .json dosyasından repoları içe aktarır
+              release-installer import <dosya> [--update | --replace]
+                                                             .txt veya .json dosyasından repoları içe aktarır
+              release-installer export <dosya | -> [--format json|txt]
+                                                             Kayıtlı repo listesini .json/.txt dosyasına veya
+                                                             ekrana ('-') dışa aktarır
               release-installer check [seçenekler]           Release'leri kontrol eder, eksik olanı kurar,
                                                              kurulu olan için güncelleme sorar
+
+            'import' Seçenekleri:
+              --update, -u          Listede zaten bulunan repoların ad/desen bilgilerini günceller
+              --replace, -r         Mevcut kayıtlı listeyi içe aktarılan liste ile tamamen değiştirir
+
+            'export' Seçenekleri:
+              --format, -f <tip>    Çıktı formatını belirtir: json veya txt (uzantıdan otomatik algılanır)
 
             'check' Seçenekleri:
               --list, -l <dosya>    Kayıtlı liste yerine verilen .txt/.json dosyasını kullanır

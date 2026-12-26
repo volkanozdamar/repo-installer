@@ -4,9 +4,23 @@ import com.installer.model.InstallStateStore
 import com.installer.model.InstalledApp
 import com.installer.model.RepoEntry
 import com.installer.model.RepoListStore
+import com.installer.parser.RepoListFormat
 import com.installer.parser.RepoParser
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+
+enum class ImportMode {
+    MERGE,
+    UPDATE,
+    REPLACE,
+}
+
+data class ImportReposResult(
+    val added: Int,
+    val updated: Int,
+    val existed: Int,
+    val totalAfterImport: Int,
+)
 
 sealed interface AddRepoResult {
     data class Added(val entry: RepoEntry) : AddRepoResult
@@ -104,6 +118,72 @@ class StorageRepository(
         val count = loadRepos().size
         saveRepos(emptyList())
         return count
+    }
+
+    fun importRepos(
+        entries: List<RepoEntry>,
+        mode: ImportMode = ImportMode.MERGE,
+    ): ImportReposResult {
+        val deduplicated = linkedMapOf<String, RepoEntry>()
+        for (entry in entries) {
+            deduplicated[entry.id.lowercase()] = entry
+        }
+        val uniqueEntries = deduplicated.values.toList()
+
+        if (mode == ImportMode.REPLACE) {
+            saveRepos(uniqueEntries)
+            return ImportReposResult(
+                added = uniqueEntries.size,
+                updated = 0,
+                existed = 0,
+                totalAfterImport = uniqueEntries.size,
+            )
+        }
+
+        val current = loadRepos().toMutableList()
+        var added = 0
+        var updated = 0
+        var existed = 0
+
+        for (entry in uniqueEntries) {
+            val existingIdx = current.indexOfFirst { it.id.equals(entry.id, ignoreCase = true) }
+            if (existingIdx >= 0) {
+                if (mode == ImportMode.UPDATE) {
+                    current[existingIdx] = entry
+                    updated++
+                } else {
+                    existed++
+                }
+            } else {
+                current.add(entry)
+                added++
+            }
+        }
+
+        if (added > 0 || updated > 0) {
+            saveRepos(current)
+        }
+
+        return ImportReposResult(
+            added = added,
+            updated = updated,
+            existed = existed,
+            totalAfterImport = current.size,
+        )
+    }
+
+    fun exportReposToString(format: RepoListFormat): String {
+        return RepoParser.formatListContent(loadRepos(), format)
+    }
+
+    fun exportReposToFile(
+        filePath: String,
+        format: RepoListFormat = RepoListFormat.inferFromPath(filePath),
+    ): Int {
+        val repos = loadRepos()
+        val content = RepoParser.formatListContent(repos, format)
+        FileOps.writeText(filePath, content)
+        return repos.size
     }
 
     fun loadState(): InstallStateStore {

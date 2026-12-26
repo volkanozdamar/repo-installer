@@ -3,13 +3,41 @@ package com.installer.parser
 import com.installer.model.GitHost
 import com.installer.model.RepoEntry
 import com.installer.model.RepoListStore
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+
+enum class RepoListFormat {
+    JSON,
+    TXT;
+
+    companion object {
+        fun parseOrNull(raw: String): RepoListFormat? = when (raw.trim().lowercase()) {
+            "json" -> JSON
+            "txt", "text", "plain" -> TXT
+            else -> null
+        }
+
+        fun inferFromPath(path: String): RepoListFormat {
+            val lower = path.trim().lowercase()
+            return when {
+                lower.endsWith(".txt") -> TXT
+                lower.endsWith(".json") -> JSON
+                else -> JSON
+            }
+        }
+    }
+}
 
 object RepoParser {
 
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
+    }
+
+    private val prettyJson = Json {
+        prettyPrint = true
+        encodeDefaults = true
     }
 
     /**
@@ -209,17 +237,21 @@ object RepoParser {
      * 2. JSON array of strings (`["https://github.com/a/b", ...]`)
      * 3. JSON array of [RepoEntry]
      * 4. Plain text (one repo spec per line, `#` comments and blank lines ignored).
-     *    Lines may also contain an optional asset pattern separated by `|` (e.g. `owner/repo | arm64`).
+     *    Lines may also contain optional fields separated by `|`:
+     *    `owner/repo | arm64` or `owner/repo | arm64 | Custom Name` or `owner/repo | | Custom Name`.
      */
     fun parseListContent(content: String): Pair<List<RepoEntry>, List<String>> {
         val trimmed = content.trim()
         if (trimmed.isEmpty()) return emptyList<RepoEntry>() to emptyList()
 
         if (trimmed.startsWith("{")) {
-            runCatching {
-                val store = json.decodeFromString<RepoListStore>(trimmed)
-                return store.repos to emptyList()
+            val decoded = runCatching {
+                json.decodeFromString<RepoListStore>(trimmed)
             }
+            return decoded.fold(
+                onSuccess = { it.repos to emptyList() },
+                onFailure = { emptyList<RepoEntry>() to listOf("Geçersiz JSON repo listesi: ${it.message}") },
+            )
         }
 
         if (trimmed.startsWith("[")) {
@@ -227,18 +259,25 @@ object RepoParser {
                 val entries = json.decodeFromString<List<RepoEntry>>(trimmed)
                 return entries to emptyList()
             }
-            runCatching {
-                val strings = json.decodeFromString<List<String>>(trimmed)
-                val parsed = mutableListOf<RepoEntry>()
-                val errors = mutableListOf<String>()
-                for (item in strings) {
-                    parse(item).fold(
-                        onSuccess = { parsed.add(it) },
-                        onFailure = { errors.add("$item: ${it.message}") },
-                    )
-                }
-                return parsed to errors
+            val stringList = runCatching {
+                json.decodeFromString<List<String>>(trimmed)
             }
+            return stringList.fold(
+                onSuccess = { strings ->
+                    val parsed = mutableListOf<RepoEntry>()
+                    val errors = mutableListOf<String>()
+                    for (item in strings) {
+                        parse(item).fold(
+                            onSuccess = { parsed.add(it) },
+                            onFailure = { errors.add("$item: ${it.message}") },
+                        )
+                    }
+                    parsed to errors
+                },
+                onFailure = {
+                    emptyList<RepoEntry>() to listOf("Geçersiz JSON repo listesi: ${it.message}")
+                },
+            )
         }
 
         val parsed = mutableListOf<RepoEntry>()
@@ -251,13 +290,38 @@ object RepoParser {
             val parts = line.split('|').map { it.trim() }
             val spec = parts[0]
             val pattern = parts.getOrNull(1)?.takeIf { it.isNotBlank() }
+            val customName = parts.getOrNull(2)?.takeIf { it.isNotBlank() }
 
-            parse(spec, assetPattern = pattern).fold(
+            parse(spec, customName = customName, assetPattern = pattern).fold(
                 onSuccess = { parsed.add(it) },
                 onFailure = { errors.add("Satır ${index + 1} ('$spec'): ${it.message}") },
             )
         }
 
         return parsed to errors
+    }
+
+    /**
+     * Serializes a list of [RepoEntry] items into JSON or plain-text format
+     * suitable for re-importing with [parseListContent].
+     */
+    fun formatListContent(repos: List<RepoEntry>, format: RepoListFormat): String {
+        return when (format) {
+            RepoListFormat.JSON -> prettyJson.encodeToString(RepoListStore(repos)) + "\n"
+            RepoListFormat.TXT -> buildString {
+                appendLine("# Release Installer Repo Listesi")
+                appendLine("# Format: <repo-url> [| <asset-deseni> [| <ozel-ad>]]")
+                for (repo in repos) {
+                    val defaultName = repo.ownerPath.substringAfterLast('/')
+                    val hasCustomName = repo.displayName.isNotBlank() && repo.displayName != defaultName
+                    val pattern = repo.assetPattern?.takeIf { it.isNotBlank() }
+                    when {
+                        hasCustomName -> appendLine("${repo.webUrl} | ${pattern.orEmpty()} | ${repo.displayName}")
+                        pattern != null -> appendLine("${repo.webUrl} | $pattern")
+                        else -> appendLine(repo.webUrl)
+                    }
+                }
+            }
+        }
     }
 }

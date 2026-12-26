@@ -8,8 +8,8 @@ GitHub ve GitLab repolarının **son release**'lerini kontrol eden; mevcut işle
 - **GitHub & GitLab Desteği**:
   - `https://github.com/owner/repo`, `github:owner/repo`, `owner/repo`
   - `https://gitlab.com/group/subgroup/repo`, `gitlab:group/repo` ve self-hosted GitLab sunucuları (`https://gitlab.sirket.com/ekip/app`)
-- **Liste Yönetimi**:
-  - Listeye repo ekleme (`add`), listeden çıkarma (`remove`), listeleme (`list`), `.txt` / `.json` dosyasından toplu içe aktarma (`import`) ve etkileşimli menü (`menu`).
+- **Liste Yönetimi & İçe/Dışa Aktarma**:
+  - Listeye repo ekleme (`add`), listeden çıkarma (`remove`), listeleme (`list`), `.txt` / `.json` dosyalarından toplu içe aktarma (`import`: birleştirme, `--update`, `--replace`), kayıtlı listeyi `.json` / `.txt` dosyasına veya standart çıktıya (`-`) dışa aktarma (`export`) ve etkileşimli menü (`menu`).
 - **Akıllı İşletim Sistemi & Mimari Eşleştirme**:
   - macOS → `.dmg` (`hdiutil` ile bağlar, `.app` paketini `/Applications` veya `~/Applications` içine `ditto` ile kurar, temizler)
   - Windows → `.exe` (kurulum sihirbazını çalıştırır veya portable `.exe`'yi yerleştirir)
@@ -62,8 +62,15 @@ release-installer list
 release-installer remove 1
 release-installer remove --all
 
-# Dosyadan liste içe aktar (.txt veya .json)
+# Dosyadan repo listesini içe aktar (.txt veya .json)
 release-installer import repos.example.txt
+release-installer import repos-backup.json --update   # Mevcut repoların ad/desen bilgisini de güncelle
+release-installer import repos-backup.json --replace  # Mevcut listeyi tamamen değiştir
+
+# Kayıtlı repo listesini dışa aktar (.json veya .txt; format uzantıdan otomatik algılanır)
+release-installer export repos-backup.json
+release-installer export repos.txt
+release-installer export - --format txt               # Dosya yerine standart çıktıya (stdout) yaz
 
 # Son release'leri kontrol et, eksik olanı kur, kurulu olan için güncelleme sor
 release-installer check

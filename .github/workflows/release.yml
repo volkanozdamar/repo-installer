@@ -26,7 +26,7 @@ concurrency:
 jobs:
   version:
     name: Resolve Release Version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
@@ -56,7 +56,7 @@ jobs:
             VERSION="${INPUT_VERSION#v}"
             TAG="v${VERSION}"
           else
-            BASE_VERSION="$(sed -nE 's/.*\?: "([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' build.gradle.kts | head -n 1)"
+            BASE_VERSION="$(sed -nE 's/^APP_VERSION = "([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' installer/cli.iyi | head -n 1)"
             BASE_VERSION="${BASE_VERSION:-1.0.0}"
             BASE_MM="$(echo "$BASE_VERSION" | awk -F. '{print $1"."$2}')"
             BASE_PATCH="$(echo "$BASE_VERSION" | awk -F. '{print $3}')"
@@ -77,139 +77,156 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
   build-macos:
-    name: Build macOS DMG & JVM JAR
+    name: Build macOS (arm64) CLI
     needs: version
     runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: 21
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Run tests (JVM + macOS ARM64)
-        run: ./gradlew jvmTest macosArm64Test
-
-      - name: Build macOS DMG installers (arm64 & x64) and JVM Fat JAR
+      - name: Install iyi
+        shell: bash
         run: |
-          chmod +x packaging/macos/package-dmg.sh
-          ./gradlew packageMacosArm64Dmg packageMacosX64Dmg jvmFatJar -PappVersion=${{ needs.version.outputs.version }}
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Upload macOS & JVM release artifacts
+      - name: Run tests
+        shell: bash
+        run: iyi test -v
+
+      - name: Build release CLI binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          iyi build --release -o dist/release-installer main.iyi
+          chmod +x dist/release-installer
+          ./dist/release-installer version
+          ./dist/release-installer help
+          ARCHIVE="release-installer-${{ needs.version.outputs.version }}-macos-arm64.tar.gz"
+          tar -czf "dist/$ARCHIVE" -C dist release-installer
+
+          # Verify install.sh end-to-end against the freshly built archive
+          TEST_STAGE="$(mktemp -d)"
+          TEST_PREFIX="$(mktemp -d)"
+          cp "dist/$ARCHIVE" "$TEST_STAGE/$ARCHIVE"
+          (cd "$TEST_STAGE" && shasum -a 256 "$ARCHIVE" > SHA256SUMS.txt)
+          RELEASE_INSTALLER_VERSION="${{ needs.version.outputs.version }}" \
+            RELEASE_INSTALLER_BASE_URL="file://$TEST_STAGE" \
+            RELEASE_INSTALLER_PREFIX="$TEST_PREFIX" \
+            sh install.sh
+          "$TEST_PREFIX/bin/release-installer" version
+          rm -rf "$TEST_STAGE" "$TEST_PREFIX"
+
+      - name: Upload macOS CLI archive
         uses: actions/upload-artifact@v4
         with:
-          name: macos-and-jvm-assets
-          path: |
-            build/dist/*.dmg
-            build/libs/*-all.jar
+          name: macos-assets
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x86_64) CLI
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install iyi
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run tests
+        shell: bash
+        run: iyi test -v
+
+      - name: Build release CLI binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          iyi build --release -o dist/release-installer main.iyi
+          chmod +x dist/release-installer
+          ./dist/release-installer version
+          ./dist/release-installer help
+          ARCHIVE="release-installer-${{ needs.version.outputs.version }}-linux-x86_64.tar.gz"
+          tar -czf "dist/$ARCHIVE" -C dist release-installer
+
+          # Verify install.sh end-to-end against the freshly built archive
+          TEST_STAGE="$(mktemp -d)"
+          TEST_PREFIX="$(mktemp -d)"
+          cp "dist/$ARCHIVE" "$TEST_STAGE/$ARCHIVE"
+          (cd "$TEST_STAGE" && sha256sum "$ARCHIVE" > SHA256SUMS.txt)
+          RELEASE_INSTALLER_VERSION="${{ needs.version.outputs.version }}" \
+            RELEASE_INSTALLER_BASE_URL="file://$TEST_STAGE" \
+            RELEASE_INSTALLER_PREFIX="$TEST_PREFIX" \
+            sh install.sh
+          "$TEST_PREFIX/bin/release-installer" version
+          rm -rf "$TEST_STAGE" "$TEST_PREFIX"
+
+      - name: Upload Linux CLI archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-assets
+          path: dist/*.tar.gz
           if-no-files-found: error
 
   build-windows:
-    name: Build Windows EXE Installer
+    name: Build Windows (x86_64) CLI
     needs: version
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: 21
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Ensure Inno Setup 6 is available
+      - name: Install iyi
         shell: pwsh
         run: |
-          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and
-              -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and
-              -not (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
-            choco install innosetup -y
-          }
+          irm https://raw.githubusercontent.com/iyilang/iyi/master/install.ps1 | iex
+          "$env:LOCALAPPDATA\Programs\iyi\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Run tests and build Windows native executable
-        shell: cmd
-        run: gradlew.bat mingwX64Test linkReleaseExecutableMingwX64 -PappVersion=${{ needs.version.outputs.version }}
+      - name: Run tests
+        shell: pwsh
+        run: iyi test -v
 
-      - name: Smoke test Windows native executable
+      - name: Build release CLI binary
         shell: pwsh
         run: |
-          .\build\bin\mingwX64\releaseExecutable\release-installer.exe help
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          iyi build --release -o dist\release-installer.exe main.iyi
+          .\dist\release-installer.exe version
+          .\dist\release-installer.exe help
+          $archive = "release-installer-${{ needs.version.outputs.version }}-windows-x86_64.zip"
+          Compress-Archive -Path dist\release-installer.exe -DestinationPath "dist\$archive" -Force
 
-      - name: Package Windows setup.exe and portable.exe
-        shell: pwsh
-        run: |
-          .\packaging\windows\package-exe.ps1 -Version "${{ needs.version.outputs.version }}"
+          # Verify install.ps1 end-to-end against the freshly built archive
+          $stage = Join-Path $env:TEMP "ri-stage-test"
+          $installDir = Join-Path $env:TEMP "ri-install-test"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "dist\$archive" (Join-Path $stage $archive) -Force
+          $hash = (Get-FileHash (Join-Path $stage $archive) -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive" | Set-Content -Path (Join-Path $stage "SHA256SUMS.txt") -Encoding ascii
+          $baseUri = ([System.Uri](Resolve-Path $stage).Path).AbsoluteUri
+          .\install.ps1 -Version "${{ needs.version.outputs.version }}" -BaseUrl $baseUri -InstallDir $installDir -NoPath
+          & (Join-Path $installDir "release-installer.exe") version
+          Remove-Item -Recurse -Force $stage, $installDir
 
-      - name: Upload Windows release artifacts
+      - name: Upload Windows CLI archive
         uses: actions/upload-artifact@v4
         with:
           name: windows-assets
-          path: build/dist/*.exe
-          if-no-files-found: error
-
-  build-linux:
-    name: Build Linux AppImage & tar.gz
-    needs: version
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Linux native dependencies (libcurl & appimagetool)
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y libcurl4-openssl-dev squashfs-tools
-          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
-          chmod +x /tmp/appimagetool
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: 21
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Run tests and build Linux packages (AppImage & tar.gz)
-        env:
-          APPIMAGETOOL: /tmp/appimagetool
-        run: |
-          chmod +x packaging/linux/package-appimage.sh
-          ./gradlew linuxX64Test packageLinuxX64TarGz packageLinuxX64AppImage -PappVersion=${{ needs.version.outputs.version }}
-
-      - name: Smoke test Linux binary and AppImage
-        shell: bash
-        run: |
-          set -euo pipefail
-          ./build/bin/linuxX64/releaseExecutable/release-installer.kexe help
-          ./build/dist/release-installer-${{ needs.version.outputs.version }}-linux-x64.AppImage --appimage-extract-and-run help
-
-      - name: Upload Linux release artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: linux-assets
-          path: |
-            build/dist/*.AppImage
-            build/dist/*.tar.gz
+          path: dist\*.zip
           if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
-    needs: [version, build-macos, build-windows, build-linux]
-    runs-on: ubuntu-latest
+    needs: [version, build-macos, build-linux, build-windows]
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

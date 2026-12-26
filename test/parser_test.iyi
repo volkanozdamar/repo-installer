@@ -1,0 +1,88 @@
+module test/parser_test
+
+import installer/model::{GitHost, RepoEntry}
+import installer/parser::{RepoListFormat, format_list_content, infer_list_format_from_path, parse_list_content, parse_list_format, parse_repo}
+
+test "parses GitHub URLs and shorthand" do
+  from_url = assert_ok { parse_repo("https://github.com/obsidianmd/obsidian-releases/releases/latest") }
+  assert_eq GitHost::GitHub, from_url.host
+  assert_eq "github:obsidianmd/obsidian-releases", from_url.id
+  assert_eq "obsidianmd/obsidian-releases", from_url.owner_path
+  assert_eq "obsidian-releases", from_url.display_name
+  assert_eq "https://github.com/obsidianmd/obsidian-releases", from_url.web_url
+
+  from_short = assert_ok { parse_repo("gh:owner/MyApp.git") }
+  assert_eq "github:owner/myapp", from_short.id
+  assert_eq "owner/MyApp", from_short.owner_path
+
+  bare = assert_ok { parse_repo("foo/bar", custom_name: "BarApp", asset_pattern: "arm64") }
+  assert_eq GitHost::GitHub, bare.host
+  assert_eq "BarApp", bare.display_name
+  assert_eq "arm64", bare.asset_pattern
+end
+
+test "parses GitLab nested and self-hosted URLs" do
+  nested = assert_ok { parse_repo("https://gitlab.com/my-org/sub-team/desktop-app/-/releases") }
+  assert_eq GitHost::GitLab, nested.host
+  assert_eq "gitlab:my-org/sub-team/desktop-app", nested.id
+  assert_eq "my-org/sub-team/desktop-app", nested.owner_path
+  assert_eq "desktop-app", nested.display_name
+  assert_eq "https://gitlab.com", nested.base_url
+
+  self_hosted = assert_ok { parse_repo("https://gitlab.company.internal/tools/client.git") }
+  assert_eq GitHost::GitLab, self_hosted.host
+  assert_eq "gitlab:gitlab.company.internal/tools/client", self_hosted.id
+  assert_eq "https://gitlab.company.internal", self_hosted.base_url
+  assert_eq "tools/client", self_hosted.owner_path
+
+  gl_short = assert_ok { parse_repo("gitlab:group/app") }
+  assert_eq GitHost::GitLab, gl_short.host
+  assert_eq "gitlab:group/app", gl_short.id
+end
+
+test "parses plain text and JSON lists" do
+  txt = "# Yorum satırı\nhttps://github.com/owner/app1\ngitlab:team/app2 | universal\n\nbad-single-segment\n"
+  parsed = parse_list_content(txt)
+  assert_eq 2, parsed.entries.size
+  assert_eq "github:owner/app1", parsed.entries[0].id
+  assert_eq "gitlab:team/app2", parsed.entries[1].id
+  assert_eq "universal", parsed.entries[1].asset_pattern
+  assert_eq 1, parsed.errors.size
+
+  json_arr = %(["https://github.com/a/b", "https://gitlab.com/c/d"])
+  json_parsed = parse_list_content(json_arr)
+  assert_eq 2, json_parsed.entries.size
+  assert_eq 0, json_parsed.errors.size
+end
+
+test "formats and round-trips JSON and TXT lists" do
+  original = [
+    assert_ok { parse_repo("https://github.com/obsidianmd/obsidian-releases") },
+    assert_ok { parse_repo("https://github.com/keepassxreboot/keepassxc", asset_pattern: "arm64") },
+    assert_ok { parse_repo("https://gitlab.company.internal/team/sub/client", custom_name: "Company Client", asset_pattern: "universal") },
+    assert_ok { parse_repo("https://gitlab.com/group/tool", custom_name: "My Tool") },
+  ] of RepoEntry
+
+  json_text = format_list_content(original, RepoListFormat::Json)
+  from_json = parse_list_content(json_text)
+  assert_eq 0, from_json.errors.size
+  assert_eq original, from_json.entries
+
+  txt_text = format_list_content(original, RepoListFormat::Txt)
+  from_txt = parse_list_content(txt_text)
+  assert_eq 0, from_txt.errors.size
+  assert_eq original, from_txt.entries
+
+  bad = parse_list_content("{ invalid json }")
+  assert_eq 0, bad.entries.size
+  assert_eq 1, bad.errors.size
+end
+
+test "infers and parses list formats" do
+  assert_eq RepoListFormat::Json, infer_list_format_from_path("backup.json")
+  assert_eq RepoListFormat::Txt, infer_list_format_from_path("repos.TXT")
+  assert_eq RepoListFormat::Json, infer_list_format_from_path("-")
+  assert_eq RepoListFormat::Json, parse_list_format("JSON")
+  assert_eq RepoListFormat::Txt, parse_list_format("txt")
+  assert_nil parse_list_format("yaml")
+end

@@ -1,0 +1,394 @@
+module installer/parser
+
+import std/json::{JSON, Any}
+import installer/model::{AppError, GitHost, RepoEntry, remove_suffix, substring_after, substring_after_last, substring_before, trim_chars}
+
+pub enum RepoListFormat
+  Json
+  Txt
+
+  def label : String
+    case self
+    in RepoListFormat::Json then "json"
+    in RepoListFormat::Txt  then "txt"
+    end
+  end
+end
+
+pub struct ParsedRepoList
+  getter entries : Array(RepoEntry)
+  getter errors : Array(String)
+
+  def initialize(@entries : Array(RepoEntry), @errors : Array(String))
+  end
+end
+
+pub def parse_list_format(raw : String) : RepoListFormat?
+  case raw.strip.downcase
+  when "json"                 then RepoListFormat::Json
+  when "txt", "text", "plain" then RepoListFormat::Txt
+  else                             nil
+  end
+end
+
+pub def infer_list_format_from_path(path : String) : RepoListFormat
+  lower = path.strip.downcase
+  if lower.ends_with?(".txt")
+    RepoListFormat::Txt
+  else
+    RepoListFormat::Json
+  end
+end
+
+def non_blank_or_nil(val : String?) : String?
+  return nil if val.nil?
+  val.strip.empty? ? nil : val
+end
+
+# Parses a repository specification into a normalized RepoEntry.
+#
+# Supported formats:
+# - https://github.com/owner/repo
+# - https://github.com/owner/repo.git
+# - https://github.com/owner/repo/releases/latest
+# - https://gitlab.com/group/repo
+# - https://gitlab.com/group/subgroup/repo/-/releases
+# - https://gitlab.example.com/team/app (self-hosted GitLab)
+# - github:owner/repo  or  gh:owner/repo
+# - gitlab:group/repo  or  gl:group/repo
+# - gitlab:gitlab.example.com/group/repo
+# - owner/repo (defaults to GitHub)
+pub def parse_repo(
+  raw_input : String,
+  custom_name : String? = nil,
+  asset_pattern : String? = nil,
+) : RepoEntry | AppError
+  trimmed = raw_input.strip
+  if trimmed.empty?
+    return AppError.new("Repo adresi boş olamaz.")
+  end
+
+  lower = trimmed.downcase
+  if lower.starts_with?("github:") || lower.starts_with?("gh:")
+    remainder = trim_chars(substring_after(trimmed, ":").strip, '/')
+    return build_github_entry(remainder, custom_name, asset_pattern)
+  end
+
+  if lower.starts_with?("gitlab:") || lower.starts_with?("gl:")
+    remainder = trim_chars(substring_after(trimmed, ":").strip, '/')
+    return build_gitlab_from_shorthand(remainder, custom_name, asset_pattern)
+  end
+
+  if lower.starts_with?("http://") || lower.starts_with?("https://")
+    return parse_http_url(trimmed, custom_name, asset_pattern)
+  end
+
+  if lower.starts_with?("github.com/") || lower.starts_with?("gitlab.com/")
+    return parse_http_url("https://#{trimmed}", custom_name, asset_pattern)
+  end
+
+  # Default bare owner/repo to GitHub
+  build_github_entry(trim_chars(trimmed, '/'), custom_name, asset_pattern)
+end
+
+def parse_http_url(
+  url : String,
+  custom_name : String?,
+  asset_pattern : String?,
+) : RepoEntry | AppError
+  scheme_end = url.byte_index("://")
+  return AppError.new("Geçersiz repo URL'si: #{url}") if scheme_end.nil?
+
+  scheme = url[0, scheme_end].downcase
+  after_scheme = url[scheme_end + 3, url.bytesize - (scheme_end + 3)]
+  slash_index = after_scheme.byte_index("/")
+  if slash_index.nil? || slash_index <= 0 || slash_index == after_scheme.bytesize - 1
+    return AppError.new("Geçersiz repo URL'si: #{url}")
+  end
+
+  host_name = after_scheme[0, slash_index].downcase
+  path_part = after_scheme[slash_index + 1, after_scheme.bytesize - (slash_index + 1)]
+  raw_path = trim_chars(substring_before(substring_before(path_part, "?"), "#"), '/')
+  base_url = "#{scheme}://#{host_name}"
+
+  if host_name == "github.com" || host_name == "www.github.com"
+    build_github_entry(raw_path, custom_name, asset_pattern)
+  else
+    build_gitlab_entry(base_url, host_name, raw_path, custom_name, asset_pattern)
+  end
+end
+
+def build_github_entry(
+  raw_path : String,
+  custom_name : String?,
+  asset_pattern : String?,
+) : RepoEntry | AppError
+  segments = raw_path.split('/').select { |s| !s.strip.empty? }
+  if segments.size < 2
+    return AppError.new("GitHub reposu 'owner/repo' formatında olmalıdır: #{raw_path}")
+  end
+
+  owner = segments[0]
+  repo = remove_suffix(segments[1], ".git")
+  if owner.strip.empty? || repo.strip.empty?
+    return AppError.new("Geçersiz GitHub repo yolu: #{raw_path}")
+  end
+
+  owner_path = "#{owner}/#{repo}"
+  id = "github:#{owner_path.downcase}"
+  display_name = non_blank_or_nil(custom_name) || repo
+
+  RepoEntry.new(
+    id: id,
+    host: GitHost::GitHub,
+    base_url: "https://github.com",
+    owner_path: owner_path,
+    display_name: display_name,
+    asset_pattern: non_blank_or_nil(asset_pattern),
+  )
+end
+
+def build_gitlab_from_shorthand(
+  remainder : String,
+  custom_name : String?,
+  asset_pattern : String?,
+) : RepoEntry | AppError
+  segments = remainder.split('/').select { |s| !s.strip.empty? }
+  if segments.size < 2
+    return AppError.new("GitLab reposu 'group/project' formatında olmalıdır: #{remainder}")
+  end
+
+  if segments.size >= 3 && segments[0].includes?(".")
+    host_name = segments[0].downcase
+    rest = [] of String
+    i = 1
+    while i < segments.size
+      rest << segments[i]
+      i = i + 1
+    end
+    build_gitlab_entry("https://#{host_name}", host_name, rest.join("/"), custom_name, asset_pattern)
+  else
+    build_gitlab_entry("https://gitlab.com", "gitlab.com", remainder, custom_name, asset_pattern)
+  end
+end
+
+def build_gitlab_entry(
+  base_url : String,
+  host_name : String,
+  raw_path : String,
+  custom_name : String?,
+  asset_pattern : String?,
+) : RepoEntry | AppError
+  before_dash = trim_chars(substring_before(raw_path, "/-/"), '/')
+  segments = before_dash.split('/').select { |s| !s.strip.empty? }
+  if segments.size < 2
+    return AppError.new("GitLab proje yolu en az 'group/project' içermelidir: #{raw_path}")
+  end
+
+  if segments.size >= 3 && segments[segments.size - 1].downcase == "releases"
+    segments.pop
+  end
+
+  last_seg = remove_suffix(segments[segments.size - 1], ".git")
+  segments[segments.size - 1] = last_seg
+
+  owner_path = segments.join("/")
+  canonical_host = host_name == "www.gitlab.com" ? "gitlab.com" : host_name
+  normalized_base = canonical_host == "gitlab.com" ? "https://gitlab.com" : base_url
+  id = if canonical_host == "gitlab.com"
+         "gitlab:#{owner_path.downcase}"
+       else
+         "gitlab:#{canonical_host}/#{owner_path.downcase}"
+       end
+  display_name = non_blank_or_nil(custom_name) || last_seg
+
+  RepoEntry.new(
+    id: id,
+    host: GitHost::GitLab,
+    base_url: normalized_base,
+    owner_path: owner_path,
+    display_name: display_name,
+    asset_pattern: non_blank_or_nil(asset_pattern),
+  )
+end
+
+def json_str(obj : Hash(String, Any), key : String) : String?
+  node = obj[key]?
+  node ? node.as_s? : nil
+end
+
+def decode_repo_entry_json(node : Any) : RepoEntry?
+  obj = node.as_h?
+  return nil if obj.nil?
+
+  id = json_str(obj, "id")
+  host_raw = json_str(obj, "host")
+  base_url = json_str(obj, "baseUrl")
+  owner_path = json_str(obj, "ownerPath")
+  display_name = json_str(obj, "displayName")
+  return nil if id.nil? || host_raw.nil? || base_url.nil? || owner_path.nil? || display_name.nil?
+
+  host = GitHost.from_wire(host_raw)
+  return nil if host.nil?
+
+  asset_pattern = non_blank_or_nil(json_str(obj, "assetPattern"))
+
+  RepoEntry.new(
+    id: id,
+    host: host,
+    base_url: base_url,
+    owner_path: owner_path,
+    display_name: display_name,
+    asset_pattern: asset_pattern,
+  )
+end
+
+pub def encode_repos_json(repos : Array(RepoEntry)) : String
+  JSON.build(indent: 2) do |j|
+    j.object do
+      j.field("repos") do
+        j.array do
+          repos.each do |repo|
+            j.object do
+              j.field("id", repo.id)
+              j.field("host", repo.host.to_wire)
+              j.field("baseUrl", repo.base_url)
+              j.field("ownerPath", repo.owner_path)
+              j.field("displayName", repo.display_name)
+              pat = repo.asset_pattern
+              if pat
+                j.field("assetPattern", pat)
+              else
+                j.field("assetPattern", nil)
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+pub def parse_repos_json(content : String) : Array(RepoEntry) | AppError
+  doc = JSON.parse?(content)
+  if doc.nil?
+    return AppError.new("Geçersiz JSON repo listesi")
+  end
+
+  if obj = doc.as_h?
+    repos_node = obj["repos"]?
+    return AppError.new("Geçersiz JSON repo listesi: 'repos' alanı eksik") if repos_node.nil?
+    arr = repos_node.as_a?
+    return AppError.new("Geçersiz JSON repo listesi: 'repos' dizi olmalıdır") if arr.nil?
+
+    entries = [] of RepoEntry
+    arr.each do |item|
+      entry = decode_repo_entry_json(item)
+      return AppError.new("Geçersiz JSON repo öğesi") if entry.nil?
+      entries << entry
+    end
+    return entries
+  end
+
+  AppError.new("Geçersiz JSON repo listesi")
+end
+
+pub def parse_list_content(content : String) : ParsedRepoList
+  trimmed = content.strip
+  return ParsedRepoList.new([] of RepoEntry, [] of String) if trimmed.empty?
+
+  if trimmed.starts_with?("{")
+    case parse_repos_json(trimmed)
+    in Array(RepoEntry)
+      return ParsedRepoList.new(it, [] of String)
+    in AppError
+      return ParsedRepoList.new([] of RepoEntry, [it.message])
+    end
+  end
+
+  if trimmed.starts_with?("[")
+    doc = JSON.parse?(trimmed)
+    if doc.nil?
+      return ParsedRepoList.new([] of RepoEntry, ["Geçersiz JSON repo listesi"])
+    end
+    arr = doc.as_a?
+    if arr.nil?
+      return ParsedRepoList.new([] of RepoEntry, ["Geçersiz JSON repo listesi"])
+    end
+
+    # Try array of RepoEntry objects first (if non-empty and first is object)
+    if !arr.empty? && arr[0].as_h?
+      entries = [] of RepoEntry
+      arr.each do |item|
+        entry = decode_repo_entry_json(item)
+        if entry.nil?
+          return ParsedRepoList.new([] of RepoEntry, ["Geçersiz JSON repo listesi"])
+        end
+        entries << entry
+      end
+      return ParsedRepoList.new(entries, [] of String)
+    end
+
+    # Otherwise array of strings
+    parsed = [] of RepoEntry
+    errors = [] of String
+    arr.each do |item|
+      str = item.as_s?
+      if str.nil?
+        return ParsedRepoList.new([] of RepoEntry, ["Geçersiz JSON repo listesi"])
+      end
+      case parse_repo(str)
+      in RepoEntry then parsed << it
+      in AppError  then errors << "#{str}: #{it.message}"
+      end
+    end
+    return ParsedRepoList.new(parsed, errors)
+  end
+
+  # Plain text format
+  parsed = [] of RepoEntry
+  errors = [] of String
+  lines = trimmed.lines
+  idx = 0
+  while idx < lines.size
+    line = substring_before(lines[idx], "#").strip
+    if !line.empty?
+      parts = line.split('|').map { |p| p.strip }
+      spec = parts[0]
+      pattern = parts.size > 1 ? non_blank_or_nil(parts[1]) : nil
+      custom_name = parts.size > 2 ? non_blank_or_nil(parts[2]) : nil
+
+      case parse_repo(spec, custom_name: custom_name, asset_pattern: pattern)
+      in RepoEntry then parsed << it
+      in AppError  then errors << "Satır #{idx + 1} ('#{spec}'): #{it.message}"
+      end
+    end
+    idx = idx + 1
+  end
+
+  ParsedRepoList.new(parsed, errors)
+end
+
+pub def format_list_content(repos : Array(RepoEntry), format : RepoListFormat) : String
+  case format
+  in RepoListFormat::Json
+    encode_repos_json(repos) + "\n"
+  in RepoListFormat::Txt
+    String.build do |sb|
+      sb << "# Release Installer Repo Listesi\n"
+      sb << "# Format: <repo-url> [| <asset-deseni> [| <ozel-ad>]]\n"
+      repos.each do |repo|
+        default_name = substring_after_last(repo.owner_path, '/')
+        has_custom_name = !repo.display_name.strip.empty? && repo.display_name != default_name
+        pat = non_blank_or_nil(repo.asset_pattern)
+        if has_custom_name
+          sb << "#{repo.web_url} | #{pat || ""} | #{repo.display_name}\n"
+        elsif pat
+          sb << "#{repo.web_url} | #{pat}\n"
+        else
+          sb << "#{repo.web_url}\n"
+        end
+      end
+    end
+  end
+end

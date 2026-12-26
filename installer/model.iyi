@@ -1,0 +1,292 @@
+module installer/model
+
+pub struct AppError
+  getter message : String
+
+  def initialize(@message : String)
+  end
+end
+
+impl Error for AppError
+  def message : String
+    @message
+  end
+end
+
+pub enum GitHost
+  GitHub
+  GitLab
+
+  def to_wire : String
+    case self
+    in GitHost::GitHub then "GITHUB"
+    in GitHost::GitLab then "GITLAB"
+    end
+  end
+
+  def self.from_wire(raw : String) : GitHost?
+    case raw.upcase
+    when "GITHUB" then GitHost::GitHub
+    when "GITLAB" then GitHost::GitLab
+    else               nil
+    end
+  end
+end
+
+pub enum PlatformOs
+  MacOS
+  Windows
+  Linux
+  Unknown
+
+  def expected_extension : String
+    case self
+    in PlatformOs::MacOS   then ".dmg"
+    in PlatformOs::Windows then ".exe"
+    in PlatformOs::Linux   then ".appimage"
+    in PlatformOs::Unknown then ""
+    end
+  end
+
+  def display_name : String
+    case self
+    in PlatformOs::MacOS   then "macOS"
+    in PlatformOs::Windows then "Windows"
+    in PlatformOs::Linux   then "Linux"
+    in PlatformOs::Unknown then "Bilinmeyen OS"
+    end
+  end
+end
+
+pub enum CpuArch
+  Arm64
+  X64
+  Unknown
+
+  def display_name : String
+    case self
+    in CpuArch::Arm64   then "arm64"
+    in CpuArch::X64     then "x86_64"
+    in CpuArch::Unknown then "unknown"
+    end
+  end
+end
+
+pub struct SystemEnvironment
+  getter os : PlatformOs
+  getter arch : CpuArch
+  getter home_dir : String
+  getter config_dir : String
+  getter temp_dir : String
+
+  def initialize(
+    @os : PlatformOs,
+    @arch : CpuArch,
+    @home_dir : String,
+    @config_dir : String,
+    @temp_dir : String,
+  )
+  end
+
+  def with_config_dir(new_config_dir : String) : SystemEnvironment
+    SystemEnvironment.new(@os, @arch, @home_dir, new_config_dir, @temp_dir)
+  end
+end
+
+pub struct RepoEntry
+  getter id : String
+  getter host : GitHost
+  getter base_url : String
+  getter owner_path : String
+  getter display_name : String
+  getter asset_pattern : String?
+
+  def initialize(
+    @id : String,
+    @host : GitHost,
+    @base_url : String,
+    @owner_path : String,
+    @display_name : String,
+    @asset_pattern : String? = nil,
+  )
+  end
+
+  def web_url : String
+    base = @base_url
+    while base.ends_with?("/")
+      base = base[0, base.bytesize - 1]
+    end
+    "#{base}/#{@owner_path}"
+  end
+
+  def ==(other : RepoEntry) : Bool
+    @id == other.id &&
+      @host == other.host &&
+      @base_url == other.base_url &&
+      @owner_path == other.owner_path &&
+      @display_name == other.display_name &&
+      @asset_pattern == other.asset_pattern
+  end
+
+  def to_s : String
+    "RepoEntry(id=#{@id}, host=#{@host.to_wire}, web_url=#{web_url}, display_name=#{@display_name}, asset_pattern=#{@asset_pattern.inspect})"
+  end
+end
+
+pub struct InstalledApp
+  getter repo_id : String
+  getter version : String
+  getter asset_name : String
+  getter install_path : String
+  getter installed_at_epoch_ms : Int64
+  getter is_virtual_path : Bool
+
+  def initialize(
+    @repo_id : String,
+    @version : String,
+    @asset_name : String,
+    @install_path : String,
+    @installed_at_epoch_ms : Int64,
+    @is_virtual_path : Bool = false,
+  )
+  end
+
+  def ==(other : InstalledApp) : Bool
+    @repo_id == other.repo_id &&
+      @version == other.version &&
+      @asset_name == other.asset_name &&
+      @install_path == other.install_path &&
+      @installed_at_epoch_ms == other.installed_at_epoch_ms &&
+      @is_virtual_path == other.is_virtual_path
+  end
+end
+
+pub struct ReleaseAsset
+  getter name : String
+  getter download_url : String
+  getter size_bytes : Int64?
+
+  def initialize(
+    @name : String,
+    @download_url : String,
+    @size_bytes : Int64? = nil,
+  )
+  end
+
+  def ==(other : ReleaseAsset) : Bool
+    @name == other.name &&
+      @download_url == other.download_url &&
+      @size_bytes == other.size_bytes
+  end
+end
+
+pub struct ReleaseInfo
+  getter tag_name : String
+  getter name : String
+  getter html_url : String?
+  getter published_at : String?
+  getter is_prerelease : Bool
+  getter assets : Array(ReleaseAsset)
+
+  def initialize(
+    @tag_name : String,
+    @name : String,
+    @html_url : String? = nil,
+    @published_at : String? = nil,
+    @is_prerelease : Bool = false,
+    @assets : Array(ReleaseAsset) = [] of ReleaseAsset,
+  )
+  end
+end
+
+pub struct CommandResult
+  getter exit_code : Int32
+  getter stdout : String
+  getter stderr : String
+
+  def initialize(@exit_code : Int32, @stdout : String, @stderr : String)
+  end
+
+  def success? : Bool
+    @exit_code == 0
+  end
+end
+
+# Shared string helpers (byte-safe, ASCII-clean, no std/text conflicts)
+
+pub def trim_chars(text : String, ch : Char) : String
+  b = ch.ord.to_u8
+  start_idx = 0
+  end_idx = text.bytesize
+  while start_idx < end_idx && text.byte_at(start_idx) == b
+    start_idx = start_idx + 1
+  end
+  while end_idx > start_idx && text.byte_at(end_idx - 1) == b
+    end_idx = end_idx - 1
+  end
+  text[start_idx, end_idx - start_idx]
+end
+
+pub def trim_end_char(text : String, ch : Char) : String
+  b = ch.ord.to_u8
+  end_idx = text.bytesize
+  while end_idx > 0 && text.byte_at(end_idx - 1) == b
+    end_idx = end_idx - 1
+  end
+  text[0, end_idx]
+end
+
+pub def substring_before(text : String, delimiter : String) : String
+  idx = text.byte_index(delimiter)
+  idx ? text[0, idx] : text
+end
+
+pub def substring_after(text : String, delimiter : String) : String
+  idx = text.byte_index(delimiter)
+  idx ? text[idx + delimiter.bytesize, text.bytesize - (idx + delimiter.bytesize)] : text
+end
+
+pub def substring_after_last(text : String, ch : Char) : String
+  b = ch.ord.to_u8
+  i = text.bytesize - 1
+  while i >= 0
+    if text.byte_at(i) == b
+      return text[i + 1, text.bytesize - (i + 1)]
+    end
+    i = i - 1
+  end
+  text
+end
+
+pub def remove_suffix(text : String, suffix : String) : String
+  if text.ends_with?(suffix)
+    text[0, text.bytesize - suffix.bytesize]
+  else
+    text
+  end
+end
+
+pub def parse_i64(text : String) : Int64?
+  s = text.strip
+  return nil if s.empty?
+  neg = false
+  idx = 0
+  if s.byte_at(0) == 45_u8 # '-'
+    neg = true
+    idx = 1
+  elsif s.byte_at(0) == 43_u8 # '+'
+    idx = 1
+  end
+  return nil if idx >= s.bytesize
+  acc = 0_i64
+  while idx < s.bytesize
+    b = s.byte_at(idx)
+    return nil if b < 48_u8 || b > 57_u8
+    digit = (b - 48_u8).to_i64
+    # Avoid overflow
+    return nil if acc > 922337203685477580_i64
+    acc = acc * 10_i64 + digit
+    idx = idx + 1
+  end
+  neg ? (0_i64 - acc) : acc
+end

@@ -1,0 +1,341 @@
+module installer/storage
+
+import std/json::{JSON, Any}
+import installer/model::{AppError, InstalledApp, RepoEntry, trim_end_char}
+import installer/parser::{RepoListFormat, encode_repos_json, format_list_content, infer_list_format_from_path, parse_repo, parse_repos_json}
+import installer/platform::{ensure_dir, join_path, path_exists?, read_text_file, write_text_file}
+
+pub enum ImportMode
+  Merge
+  Update
+  Replace
+end
+
+pub struct ImportReposResult
+  getter added : Int32
+  getter updated : Int32
+  getter existed : Int32
+  getter total_after_import : Int32
+
+  def initialize(
+    @added : Int32,
+    @updated : Int32,
+    @existed : Int32,
+    @total_after_import : Int32,
+  )
+  end
+end
+
+pub enum AddRepoKind
+  Added
+  Updated
+  AlreadyExists
+end
+
+pub struct AddRepoResult
+  getter kind : AddRepoKind
+  getter entry : RepoEntry
+
+  def initialize(@kind : AddRepoKind, @entry : RepoEntry)
+  end
+end
+
+pub struct RemoveRepoResult
+  getter removed : RepoEntry?
+  getter query : String
+
+  def initialize(@removed : RepoEntry?, @query : String)
+  end
+
+  def found? : Bool
+    !@removed.nil?
+  end
+end
+
+pub class StorageRepository
+  getter config_dir : String
+  getter repos_file_path : String
+  getter state_file_path : String
+
+  def initialize(@config_dir : String)
+    @repos_file_path = join_path(@config_dir, "repos.json")
+    @state_file_path = join_path(@config_dir, "state.json")
+  end
+
+  pub def load_repos : Array(RepoEntry)
+    return [] of RepoEntry unless path_exists?(@repos_file_path)
+    raw = read_text_file(@repos_file_path)
+    return [] of RepoEntry unless raw.is_a?(String)
+    parsed = parse_repos_json(raw)
+    parsed.is_a?(Array(RepoEntry)) ? parsed : [] of RepoEntry
+  end
+
+  pub def save_repos(repos : Array(RepoEntry)) : Nil | AppError
+    ensure_dir(@config_dir)
+    encoded = encode_repos_json(repos)
+    write_text_file(@repos_file_path, encoded)
+  end
+
+  pub def add_repo(entry : RepoEntry, update_if_exists : Bool = false) : AddRepoResult
+    current = load_repos
+    existing_idx = find_repo_index_by_id(current, entry.id)
+    if existing_idx >= 0
+      if update_if_exists
+        current[existing_idx] = entry
+        save_repos(current)
+        return AddRepoResult.new(AddRepoKind::Updated, entry)
+      else
+        return AddRepoResult.new(AddRepoKind::AlreadyExists, current[existing_idx])
+      end
+    end
+    current << entry
+    save_repos(current)
+    AddRepoResult.new(AddRepoKind::Added, entry)
+  end
+
+  pub def remove_repo(query : String) : RemoveRepoResult
+    trimmed = query.strip
+    current = load_repos
+    return RemoveRepoResult.new(nil, query) if current.empty?
+
+    numeric_index = trimmed.to_i?
+    if numeric_index && numeric_index >= 1 && numeric_index <= current.size
+      removed = remove_at(current, numeric_index - 1)
+      save_repos(current)
+      return RemoveRepoResult.new(removed, query)
+    end
+
+    parsed = parse_repo(trimmed)
+    parsed_id = parsed.is_a?(RepoEntry) ? parsed.id : nil
+    trimmed_low = trimmed.downcase
+    trimmed_url_low = trim_end_char(trimmed, '/').downcase
+
+    match_idx = -1
+    i = 0
+    while i < current.size
+      repo = current[i]
+      if repo.id.downcase == trimmed_low ||
+         (parsed_id && repo.id.downcase == parsed_id.downcase) ||
+         repo.owner_path.downcase == trimmed_low ||
+         repo.display_name.downcase == trimmed_low ||
+         repo.web_url.downcase == trimmed_url_low
+        match_idx = i
+        break
+      end
+      i = i + 1
+    end
+
+    return RemoveRepoResult.new(nil, query) if match_idx < 0
+
+    removed = remove_at(current, match_idx)
+    save_repos(current)
+    RemoveRepoResult.new(removed, query)
+  end
+
+  pub def clear_repos : Int32
+    count = load_repos.size
+    save_repos([] of RepoEntry)
+    count
+  end
+
+  pub def import_repos(
+    entries : Array(RepoEntry),
+    mode : ImportMode = ImportMode::Merge,
+  ) : ImportReposResult
+    # Deduplicate preserving last entry for each lowercase id in insertion order
+    order = [] of String
+    by_id = {} of String => RepoEntry
+    entries.each do |entry|
+      key = entry.id.downcase
+      order << key unless by_id.has_key?(key)
+      by_id[key] = entry
+    end
+
+    unique_entries = [] of RepoEntry
+    order.each do |key|
+      unique_entries << by_id[key]
+    end
+
+    if mode == ImportMode::Replace
+      save_repos(unique_entries)
+      return ImportReposResult.new(unique_entries.size, 0, 0, unique_entries.size)
+    end
+
+    current = load_repos
+    added = 0
+    updated = 0
+    existed = 0
+
+    unique_entries.each do |entry|
+      existing_idx = find_repo_index_by_id(current, entry.id)
+      if existing_idx >= 0
+        if mode == ImportMode::Update
+          current[existing_idx] = entry
+          updated = updated + 1
+        else
+          existed = existed + 1
+        end
+      else
+        current << entry
+        added = added + 1
+      end
+    end
+
+    save_repos(current) if added > 0 || updated > 0
+    ImportReposResult.new(added, updated, existed, current.size)
+  end
+
+  pub def export_repos_to_string(format : RepoListFormat) : String
+    format_list_content(load_repos, format)
+  end
+
+  pub def export_repos_to_file(
+    file_path : String,
+    format : RepoListFormat? = nil,
+  ) : Int32 | AppError
+    repos = load_repos
+    effective_format = format || infer_list_format_from_path(file_path)
+    content = format_list_content(repos, effective_format)
+    write_text_file(file_path, content)!
+    repos.size
+  end
+
+  pub def load_state : Hash(String, InstalledApp)
+    result = {} of String => InstalledApp
+    return result unless path_exists?(@state_file_path)
+
+    raw = read_text_file(@state_file_path)
+    return result unless raw.is_a?(String)
+
+    doc = JSON.parse?(raw)
+    return result if doc.nil?
+
+    root = doc.as_h?
+    return result if root.nil?
+
+    installed_node = root["installed"]?
+    return result if installed_node.nil?
+
+    installed_map = installed_node.as_h?
+    return result if installed_map.nil?
+
+    installed_map.each do |key, value|
+      app = decode_installed_app_json(value)
+      result[key] = app if app
+    end
+    result
+  end
+
+  pub def save_state(installed : Hash(String, InstalledApp)) : Nil | AppError
+    ensure_dir(@config_dir)
+    encoded = encode_state_json(installed)
+    write_text_file(@state_file_path, encoded)
+  end
+
+  pub def get_installed_app(repo_id : String) : InstalledApp?
+    state = load_state
+    app = state[repo_id]?
+    return nil if app.nil?
+
+    # Verify on-disk presence for non-virtual paths
+    if !app.is_virtual_path && !path_exists?(app.install_path)
+      return nil
+    end
+    app
+  end
+
+  pub def record_installed_app(app : InstalledApp) : Nil
+    state = load_state
+    state[app.repo_id] = app
+    save_state(state)
+  end
+
+  pub def remove_installed_app(repo_id : String) : Nil
+    state = load_state
+    if state.has_key?(repo_id)
+      state.delete(repo_id)
+      save_state(state)
+    end
+  end
+
+  private def find_repo_index_by_id(list : Array(RepoEntry), id : String) : Int32
+    target = id.downcase
+    i = 0
+    while i < list.size
+      return i if list[i].id.downcase == target
+      i = i + 1
+    end
+    -1
+  end
+
+  private def remove_at(list : Array(RepoEntry), index : Int32) : RepoEntry
+    removed = list[index]
+    i = index
+    while i + 1 < list.size
+      list[i] = list[i + 1]
+      i = i + 1
+    end
+    list.pop
+    removed
+  end
+end
+
+def json_str(obj : Hash(String, Any), key : String) : String?
+  node = obj[key]?
+  node ? node.as_s? : nil
+end
+
+def json_i64(obj : Hash(String, Any), key : String) : Int64?
+  node = obj[key]?
+  node ? node.as_i64? : nil
+end
+
+def json_bool(obj : Hash(String, Any), key : String) : Bool?
+  node = obj[key]?
+  node ? node.as_bool? : nil
+end
+
+def decode_installed_app_json(node : Any) : InstalledApp?
+  obj = node.as_h?
+  return nil if obj.nil?
+
+  repo_id = json_str(obj, "repoId")
+  version = json_str(obj, "version")
+  asset_name = json_str(obj, "assetName")
+  install_path = json_str(obj, "installPath")
+  installed_at = json_i64(obj, "installedAtEpochMs")
+  return nil if repo_id.nil? || version.nil? || asset_name.nil? || install_path.nil? || installed_at.nil?
+
+  is_virtual = json_bool(obj, "isVirtualPath") || false
+  InstalledApp.new(
+    repo_id: repo_id,
+    version: version,
+    asset_name: asset_name,
+    install_path: install_path,
+    installed_at_epoch_ms: installed_at,
+    is_virtual_path: is_virtual,
+  )
+end
+
+def encode_state_json(installed : Hash(String, InstalledApp)) : String
+  JSON.build(indent: 2) do |j|
+    j.object do
+      j.field("installed") do
+        j.object do
+          installed.each do |key, app|
+            j.field(key) do
+              j.object do
+                j.field("repoId", app.repo_id)
+                j.field("version", app.version)
+                j.field("assetName", app.asset_name)
+                j.field("installPath", app.install_path)
+                j.field("installedAtEpochMs", app.installed_at_epoch_ms)
+                j.field("isVirtualPath", app.is_virtual_path)
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+end

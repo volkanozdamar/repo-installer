@@ -1,0 +1,516 @@
+module installer/cli
+
+import installer/manager::{ConsoleIO, ReleaseManager, StdConsoleIO}
+import installer/model::{AppError, RepoEntry, SystemEnvironment}
+import installer/network::{HttpReleaseClient, ReleaseApiClient}
+import installer/package_installer::{DefaultPackageInstaller, PackageInstaller}
+import installer/parser::{RepoListFormat, format_list_content, infer_list_format_from_path, parse_list_content, parse_list_format, parse_repo}
+import installer/platform::{detect_system_environment, path_exists?, read_text_file, write_text_file}
+import installer/storage::{AddRepoKind, ImportMode, StorageRepository}
+
+APP_VERSION = "2.0.0"
+
+pub class CliApp
+  @env : SystemEnvironment
+  @io : ConsoleIO
+  @release_client : ReleaseApiClient
+  @installer : PackageInstaller
+
+  def initialize(
+    @env : SystemEnvironment = detect_system_environment,
+    @io : ConsoleIO = StdConsoleIO.new,
+    @release_client : ReleaseApiClient = HttpReleaseClient.new,
+    @installer : PackageInstaller = DefaultPackageInstaller.new,
+  )
+  end
+
+  pub def run(args : Array(String)) : Nil
+    # Extract global --config <dir> option if provided
+    filtered = [] of String
+    custom_config_dir : String? = nil
+    i = 0
+    while i < args.size
+      if args[i] == "--config" && i + 1 < args.size
+        custom_config_dir = args[i + 1]
+        i = i + 2
+      else
+        filtered << args[i]
+        i = i + 1
+      end
+    end
+
+    effective_env = custom_config_dir ? @env.with_config_dir(custom_config_dir) : @env
+    storage = StorageRepository.new(effective_env.config_dir)
+
+    if filtered.empty?
+      run_interactive_menu(storage, effective_env)
+      return
+    end
+
+    command = filtered[0].downcase
+    rest = [] of String
+    j = 1
+    while j < filtered.size
+      rest << filtered[j]
+      j = j + 1
+    end
+
+    case command
+    when "help", "-h", "--help"
+      print_help
+    when "version", "-v", "--version"
+      @io.write_line("release-installer #{APP_VERSION} (#{effective_env.os.display_name}/#{effective_env.arch.display_name})")
+    when "list", "ls"
+      handle_list(storage)
+    when "add"
+      handle_add(storage, rest)
+    when "remove", "rm", "del", "delete"
+      handle_remove(storage, rest)
+    when "import"
+      handle_import(storage, rest)
+    when "export"
+      handle_export(storage, rest)
+    when "check", "sync", "run", "install", "update"
+      handle_check(storage, effective_env, rest)
+    when "menu", "interactive"
+      run_interactive_menu(storage, effective_env)
+    else
+      @io.write_line("Bilinmeyen komut: '#{command}'")
+      @io.write_line("Yardım için: release-installer help")
+    end
+  end
+
+  private def handle_list(storage : StorageRepository) : Nil
+    repos = storage.load_repos
+    if repos.empty?
+      @io.write_line("Kayıtlı repo yok.")
+      @io.write_line("Eklemek için: release-installer add https://github.com/owner/repo")
+      return
+    end
+
+    @io.write_line("Kayıtlı Repolar (#{repos.size}) — Konum: #{storage.repos_file_path}")
+    @io.write_line("─" * 76)
+    idx = 0
+    while idx < repos.size
+      repo = repos[idx]
+      installed = storage.get_installed_app(repo.id)
+      status = if installed
+                 "Kurulu: #{installed.version} (#{installed.install_path})"
+               else
+                 "Kurulu değil"
+               end
+      pat = repo.asset_pattern
+      pattern_note = pat ? " | Desen: #{pat}" : ""
+      @io.write_line("#{idx + 1}. [#{repo.host.to_wire}] #{repo.display_name} — #{repo.web_url}#{pattern_note}")
+      @io.write_line("   Durum: #{status}")
+      idx = idx + 1
+    end
+    @io.write_line("─" * 76)
+  end
+
+  private def handle_add(storage : StorageRepository, args : Array(String)) : Nil
+    if args.empty?
+      @io.write_line("Kullanım: release-installer add <repo-url-veya-kisa-ad> [--name <ad>] [--pattern <desen>]")
+      @io.write_line("Örnek:    release-installer add https://github.com/obsidianmd/obsidian-releases")
+      @io.write_line("Örnek:    release-installer add https://gitlab.com/group/project")
+      return
+    end
+
+    custom_name : String? = nil
+    asset_pattern : String? = nil
+    positional = [] of String
+
+    i = 0
+    while i < args.size
+      arg = args[i]
+      if (arg == "--name" || arg == "-n") && i + 1 < args.size
+        custom_name = args[i + 1]
+        i = i + 2
+      elsif (arg == "--pattern" || arg == "-p") && i + 1 < args.size
+        asset_pattern = args[i + 1]
+        i = i + 2
+      else
+        positional << arg
+        i = i + 1
+      end
+    end
+
+    if positional.empty?
+      @io.write_line("Hata: En az bir repo adresi belirtmelisiniz.")
+      return
+    end
+
+    positional.each do |raw|
+      effective_name = positional.size == 1 ? custom_name : nil
+      parsed = parse_repo(raw, custom_name: effective_name, asset_pattern: asset_pattern)
+      case parsed
+      in RepoEntry
+        update_existing = !asset_pattern.nil? || !custom_name.nil?
+        res = storage.add_repo(parsed, update_if_exists: update_existing)
+        case res.kind
+        in AddRepoKind::Added
+          @io.write_line("✓ Eklendi: [#{parsed.host.to_wire}] #{parsed.display_name} (#{parsed.web_url})")
+        in AddRepoKind::Updated
+          @io.write_line("✓ Güncellendi: [#{parsed.host.to_wire}] #{parsed.display_name} (#{parsed.web_url})")
+        in AddRepoKind::AlreadyExists
+          @io.write_line("• Zaten listede: #{res.entry.display_name} (#{res.entry.web_url})")
+        end
+      in AppError
+        @io.write_line("✗ Eklenemedi ('#{raw}'): #{parsed.message}")
+      end
+    end
+  end
+
+  private def handle_remove(storage : StorageRepository, args : Array(String)) : Nil
+    if args.empty?
+      @io.write_line("Kullanım: release-installer remove <sira-no | id | url | ad> [--all]")
+      return
+    end
+
+    if args.includes?("--all")
+      count = storage.clear_repos
+      @io.write_line("✓ Listeden #{count} repo temizlendi.")
+      return
+    end
+
+    args.each do |query|
+      res = storage.remove_repo(query)
+      if removed = res.removed
+        @io.write_line("✓ Çıkarıldı: #{removed.display_name} (#{removed.web_url})")
+      else
+        @io.write_line("✗ Listede bulunamadı: '#{res.query}'")
+      end
+    end
+  end
+
+  private def handle_import(storage : StorageRepository, args : Array(String)) : Nil
+    file_path : String? = nil
+    replace = false
+    update = false
+
+    i = 0
+    while i < args.size
+      arg = args[i]
+      if arg == "--replace" || arg == "-r"
+        replace = true
+      elsif arg == "--update" || arg == "-u"
+        update = true
+      elsif file_path.nil?
+        file_path = arg
+      end
+      i = i + 1
+    end
+
+    if file_path.nil? || file_path.strip.empty?
+      @io.write_line("Kullanım: release-installer import <dosya-yolu> [--update | --replace]")
+      return
+    end
+
+    if replace && update
+      @io.write_line("✗ Hata: --replace ve --update birlikte kullanılamaz.")
+      return
+    end
+
+    unless path_exists?(file_path)
+      @io.write_line("✗ Dosya bulunamadı: #{file_path}")
+      return
+    end
+
+    content = read_text_file(file_path)
+    if content.is_a?(AppError)
+      @io.write_line("✗ Dosya okunamadı: #{content.message}")
+      return
+    end
+
+    parsed = parse_list_content(content)
+    if parsed.entries.empty?
+      @io.write_line("⚠ Dosyada içe aktarılacak geçerli repo bulunamadı.")
+      unless parsed.errors.empty?
+        @io.write_line("⚠ Hatalı satırlar:")
+        parsed.errors.each { |e| @io.write_line("  - #{e}") }
+      end
+      return
+    end
+
+    mode = if replace
+             ImportMode::Replace
+           elsif update
+             ImportMode::Update
+           else
+             ImportMode::Merge
+           end
+    result = storage.import_repos(parsed.entries, mode)
+
+    case mode
+    in ImportMode::Replace
+      @io.write_line("✓ Liste değiştirildi: #{result.total_after_import} repo içe aktarıldı.")
+    in ImportMode::Update
+      @io.write_line("✓ İçe aktarma tamamlandı: #{result.added} yeni eklendi, #{result.updated} güncellendi (toplam: #{result.total_after_import}).")
+    in ImportMode::Merge
+      @io.write_line("✓ İçe aktarma tamamlandı: #{result.added} yeni repo eklendi, #{result.existed} zaten listedeydi (toplam: #{result.total_after_import}).")
+    end
+
+    unless parsed.errors.empty?
+      @io.write_line("⚠ Hatalı satırlar:")
+      parsed.errors.each { |e| @io.write_line("  - #{e}") }
+    end
+  end
+
+  private def handle_export(storage : StorageRepository, args : Array(String)) : Nil
+    file_path : String? = nil
+    format_arg : String? = nil
+
+    i = 0
+    while i < args.size
+      arg = args[i]
+      if arg == "--format" || arg == "-f"
+        if i + 1 >= args.size
+          @io.write_line("✗ Hata: --format seçeneği bir değer gerektirir (json veya txt).")
+          return
+        end
+        format_arg = args[i + 1]
+        i = i + 2
+      else
+        file_path = arg if file_path.nil?
+        i = i + 1
+      end
+    end
+
+    if file_path.nil? || file_path.strip.empty?
+      @io.write_line("Kullanım: release-installer export <dosya-yolu | -> [--format json|txt]")
+      @io.write_line("Örnek:    release-installer export repos-backup.json")
+      @io.write_line("Örnek:    release-installer export repos.txt")
+      @io.write_line("Örnek:    release-installer export - --format txt")
+      return
+    end
+
+    format : RepoListFormat = if format_arg
+      parsed_fmt = parse_list_format(format_arg)
+      if parsed_fmt.nil?
+        @io.write_line("✗ Geçersiz format: '#{format_arg}'. Desteklenen formatlar: json, txt")
+        return
+      end
+      parsed_fmt
+    else
+      infer_list_format_from_path(file_path)
+    end
+
+    repos = storage.load_repos
+    if repos.empty?
+      @io.write_line("Kayıtlı repo yok. Dışa aktarılacak öğe bulunamadı.")
+      return
+    end
+
+    content = format_list_content(repos, format)
+    if file_path == "-"
+      @io.write_text(content)
+      return
+    end
+
+    written = write_text_file(file_path, content)
+    if written.is_a?(AppError)
+      @io.write_line("✗ Dosyaya yazılamadı ('#{file_path}'): #{written.message}")
+    else
+      @io.write_line("✓ #{repos.size} repo dışa aktarıldı (#{format.label}): #{file_path}")
+    end
+  end
+
+  private def handle_check(
+    storage : StorageRepository,
+    effective_env : SystemEnvironment,
+    args : Array(String),
+  ) : Nil
+    list_file : String? = nil
+    dry_run = false
+    auto_yes = false
+
+    i = 0
+    while i < args.size
+      arg = args[i]
+      if (arg == "--list" || arg == "-l") && i + 1 < args.size
+        list_file = args[i + 1]
+        i = i + 2
+      elsif arg == "--dry-run"
+        dry_run = true
+        i = i + 1
+      elsif arg == "--yes" || arg == "-y"
+        auto_yes = true
+        i = i + 1
+      else
+        i = i + 1
+      end
+    end
+
+    repos = if list_file
+              unless path_exists?(list_file)
+                @io.write_line("✗ Liste dosyası bulunamadı: #{list_file}")
+                return
+              end
+              content = read_text_file(list_file)
+              if content.is_a?(AppError)
+                @io.write_line("✗ Liste dosyası okunamadı: #{content.message}")
+                return
+              end
+              parsed = parse_list_content(content)
+              unless parsed.errors.empty?
+                @io.write_line("⚠ Liste dosyasındaki hatalı satırlar atlandı:")
+                parsed.errors.each { |e| @io.write_line("  - #{e}") }
+              end
+              parsed.entries
+            else
+              storage.load_repos
+            end
+
+    manager = ReleaseManager.new(
+      storage: storage,
+      release_client: @release_client,
+      installer: @installer,
+      env: effective_env,
+      io: @io,
+    )
+    manager.sync_repos(repos, dry_run: dry_run, auto_approve_updates: auto_yes)
+  end
+
+  private def run_interactive_menu(
+    storage : StorageRepository,
+    effective_env : SystemEnvironment,
+  ) : Nil
+    @io.write_line("╔═══════════════════════════════════════════════════════════╗")
+    @io.write_line("║         Release Installer (GitHub & GitLab — iyi)         ║")
+    @io.write_line("╚═══════════════════════════════════════════════════════════╝")
+    @io.write_line("Sistem: #{effective_env.os.display_name} (#{effective_env.arch.display_name}) | Paket: #{effective_env.os.expected_extension}")
+    @io.write_line("")
+
+    while true
+      @io.write_line("Menü:")
+      @io.write_line("  1) Repo listesini görüntüle")
+      @io.write_line("  2) Listeye repo ekle (GitHub / GitLab)")
+      @io.write_line("  3) Listeden repo çıkar")
+      @io.write_line("  4) Repo listesini içe aktar (.txt / .json)")
+      @io.write_line("  5) Repo listesini dışa aktar (.txt / .json)")
+      @io.write_line("  6) Son release'leri kontrol et — Kur / Güncelle")
+      @io.write_line("  7) Deneme kontrolü yap (dry-run)")
+      @io.write_line("  0) Çıkış")
+      @io.write_text("Seçiminiz: ")
+
+      raw_choice = @io.read_line
+      break if raw_choice.nil?
+      choice = raw_choice.strip
+      @io.write_line("")
+
+      case choice
+      when "1"
+        handle_list(storage)
+      when "2"
+        @io.write_text("Repo URL veya kısa ad (örn: https://github.com/owner/repo veya gitlab:group/app): ")
+        raw = (@io.read_line || "").strip
+        unless raw.empty?
+          @io.write_text("İsteğe bağlı özel ad (boş bırakılabilir): ")
+          name_in = (@io.read_line || "").strip
+          @io.write_text("İsteğe bağlı dosya adı deseni / regex (boş bırakılabilir, örn: arm64): ")
+          pat_in = (@io.read_line || "").strip
+
+          add_args = [raw]
+          unless name_in.empty?
+            add_args << "--name"
+            add_args << name_in
+          end
+          unless pat_in.empty?
+            add_args << "--pattern"
+            add_args << pat_in
+          end
+          handle_add(storage, add_args)
+        end
+      when "3"
+        handle_list(storage)
+        unless storage.load_repos.empty?
+          @io.write_text("Çıkarılacak repo sıra numarası, adı veya URL'si: ")
+          query = (@io.read_line || "").strip
+          handle_remove(storage, [query]) unless query.empty?
+        end
+      when "4"
+        @io.write_text("İçe aktarılacak liste dosyasının yolu (.txt veya .json): ")
+        path = (@io.read_line || "").strip
+        unless path.empty?
+          @io.write_text("Mod [1: Birleştir (varsayılan), 2: Mevcutları güncelle, 3: Listeyi değiştir]: ")
+          mode_choice = (@io.read_line || "").strip
+          import_args = [path]
+          if mode_choice == "2"
+            import_args << "--update"
+          elsif mode_choice == "3"
+            import_args << "--replace"
+          end
+          handle_import(storage, import_args)
+        end
+      when "5"
+        @io.write_text("Dışa aktarılacak dosya yolu (örn: repos.json, repos.txt veya '-' ile ekrana): ")
+        path = (@io.read_line || "").strip
+        unless path.empty?
+          if path == "-"
+            @io.write_text("Format [json / txt] (varsayılan json): ")
+            fmt = (@io.read_line || "").strip
+            export_args = fmt.empty? ? [path] : [path, "--format", fmt]
+            handle_export(storage, export_args)
+          else
+            handle_export(storage, [path])
+          end
+        end
+      when "6"
+        handle_check(storage, effective_env, [] of String)
+      when "7"
+        handle_check(storage, effective_env, ["--dry-run"])
+      when "0", "q", "exit", "quit"
+        @io.write_line("Çıkış yapılıyor.")
+        break
+      else
+        @io.write_line("Geçersiz seçim: '#{choice}'")
+      end
+
+      @io.write_line("")
+    end
+  end
+
+  private def print_help : Nil
+    @io.write_line("Release Installer — GitHub & GitLab Release Kurucu / Güncelleyici (iyi CLI)")
+    @io.write_line("")
+    @io.write_line("Kullanım:")
+    @io.write_line("  release-installer                              Etkileşimli menüyü açar")
+    @io.write_line("  release-installer list                         Kayıtlı repoları ve kurulum durumlarını listeler")
+    @io.write_line("  release-installer add <repo> [--name N] [--pattern P]")
+    @io.write_line("                                                 Listeye GitHub veya GitLab reposu ekler")
+    @io.write_line("  release-installer remove <no|id|url|ad>        Listeden repo çıkarır (--all ile tümünü siler)")
+    @io.write_line("  release-installer import <dosya> [--update | --replace]")
+    @io.write_line("                                                 .txt veya .json dosyasından repoları içe aktarır")
+    @io.write_line("  release-installer export <dosya | -> [--format json|txt]")
+    @io.write_line("                                                 Kayıtlı repo listesini .json/.txt dosyasına veya")
+    @io.write_line("                                                 ekrana ('-') dışa aktarır")
+    @io.write_line("  release-installer check [seçenekler]           Release'leri kontrol eder, eksik olanı kurar,")
+    @io.write_line("                                                 kurulu olan için güncelleme sorar")
+    @io.write_line("  release-installer version                      Sürüm ve platform bilgisini gösterir")
+    @io.write_line("")
+    @io.write_line("'import' Seçenekleri:")
+    @io.write_line("  --update, -u          Listede zaten bulunan repoların ad/desen bilgilerini günceller")
+    @io.write_line("  --replace, -r         Mevcut kayıtlı listeyi içe aktarılan liste ile tamamen değiştirir")
+    @io.write_line("")
+    @io.write_line("'export' Seçenekleri:")
+    @io.write_line("  --format, -f <tip>    Çıktı formatını belirtir: json veya txt (uzantıdan otomatik algılanır)")
+    @io.write_line("")
+    @io.write_line("'check' Seçenekleri:")
+    @io.write_line("  --list, -l <dosya>    Kayıtlı liste yerine verilen .txt/.json dosyasını kullanır")
+    @io.write_line("  --dry-run             İndirme/kurulum yapmadan sadece kontrol çıktısını gösterir")
+    @io.write_line("  --yes, -y             Güncelleme onaylarını sormadan otomatik kabul eder")
+    @io.write_line("")
+    @io.write_line("Genel Seçenekler:")
+    @io.write_line("  --config <dizin>      Veri ve ayar dizinini değiştirir (varsayılan: ~/.release-installer)")
+    @io.write_line("")
+    @io.write_line("Desteklenen Repo Formatları:")
+    @io.write_line("  https://github.com/owner/repo")
+    @io.write_line("  https://gitlab.com/group/subgroup/repo")
+    @io.write_line("  https://gitlab.sirket.com/ekip/uygulama")
+    @io.write_line("  github:owner/repo  |  gitlab:group/repo  |  owner/repo")
+    @io.write_line("")
+    @io.write_line("Ortam Değişkenleri (İsteğe Bağlı):")
+    @io.write_line("  GITHUB_TOKEN          GitHub API rate limit artışı ve özel repolar için")
+    @io.write_line("  GITLAB_TOKEN          GitLab özel repoları için Personal Access Token")
+  end
+end

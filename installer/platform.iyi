@@ -1,0 +1,150 @@
+module installer/platform
+
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File, IOError}
+import std/file_utils::{FileUtils}
+import std/process::{Process, ProcessResult, ProcessError}
+import std/time::{Time}
+import installer/model::{AppError, CommandResult, CpuArch, PlatformOs, SystemEnvironment, trim_end_char}
+
+pub def detect_system_environment : SystemEnvironment
+  os = {% if flag?(:darwin) %}
+         PlatformOs::MacOS
+       {% elsif flag?(:win32) %}
+         PlatformOs::Windows
+       {% elsif flag?(:linux) %}
+         PlatformOs::Linux
+       {% else %}
+         PlatformOs::Unknown
+       {% end %}
+
+  arch = {% if flag?(:aarch64) %}
+           CpuArch::Arm64
+         {% elsif flag?(:x86_64) %}
+           CpuArch::X64
+         {% else %}
+           CpuArch::Unknown
+         {% end %}
+
+  {% if flag?(:win32) %}
+    home_dir = non_blank_env("USERPROFILE") || non_blank_env("HOME") || "C:\\Users\\Public"
+    local_app_data = non_blank_env("LOCALAPPDATA") || home_dir
+    config_dir = join_path(local_app_data, "ReleaseInstaller")
+    temp_dir = trim_end_char(Dir.tempdir, '\\')
+    SystemEnvironment.new(os, arch, home_dir, config_dir, temp_dir)
+  {% else %}
+    home_dir = non_blank_env("HOME") || "/tmp"
+    config_dir = join_path(home_dir, ".release-installer")
+    temp_dir = trim_end_char(Dir.tempdir, '/')
+    SystemEnvironment.new(os, arch, home_dir, config_dir, temp_dir)
+  {% end %}
+end
+
+pub def get_env(name : String) : String?
+  ENV[name]?
+end
+
+def non_blank_env(name : String) : String?
+  val = ENV[name]?
+  return nil if val.nil?
+  val.strip.empty? ? nil : val
+end
+
+pub def current_time_ms : Int64
+  Time.utc.to_unix_ms
+end
+
+pub def run_command(command : Array(String)) : CommandResult
+  if command.empty?
+    return CommandResult.new(-1, "", "Boş komut")
+  end
+
+  prog = command[0]
+  args = [] of String
+  i = 1
+  while i < command.size
+    args << command[i]
+    i = i + 1
+  end
+
+  case Process.run(prog, args)
+  in ProcessResult
+    CommandResult.new(it.exit_code, it.stdout.strip, it.stderr.strip)
+  in ProcessError
+    CommandResult.new(-1, "", it.message)
+  in Cancelled
+    CommandResult.new(-1, "", "Komut iptal edildi")
+  end
+end
+
+pub def make_executable(path : String) : Bool
+  {% if flag?(:win32) %}
+    true
+  {% else %}
+    File.chmod(path, 0o755)
+    true
+  {% end %}
+end
+
+# Filesystem helpers
+
+pub def join_path(a : String, b : String) : String
+  File.join(a, b)
+end
+
+pub def join_path(a : String, b : String, c : String) : String
+  File.join(File.join(a, b), c)
+end
+
+pub def path_exists?(path : String) : Bool
+  File.exists?(path) || Dir.exists?(path)
+end
+
+pub def read_text_file(path : String) : String | AppError
+  case File.read?(path)
+  in String
+    it
+  in IOError
+    AppError.new(it.message)
+  end
+end
+
+pub def write_text_file(path : String, content : String) : Nil | AppError
+  parent = File.dirname(path)
+  if !parent.empty? && parent != "." && parent != path
+    Dir.mkdir_p(parent)
+  end
+  case File.write?(path, content)
+  in Nil
+    nil
+  in IOError
+    AppError.new(it.message)
+  end
+end
+
+pub def ensure_dir(path : String) : Nil
+  Dir.mkdir_p(path) unless path.empty?
+end
+
+pub def list_dir_children(path : String) : Array(String)
+  return [] of String unless Dir.exists?(path)
+  Dir.children(path)
+end
+
+pub def copy_file(source : String, destination : String) : Nil | AppError
+  parent = File.dirname(destination)
+  if !parent.empty? && parent != "." && parent != destination
+    Dir.mkdir_p(parent)
+  end
+  if !File.exists?(source)
+    return AppError.new("Kaynak dosya bulunamadı: #{source}")
+  end
+  FileUtils.cp(source, destination)
+  nil
+end
+
+pub def delete_recursively(path : String) : Nil
+  return unless path_exists?(path)
+  FileUtils.rm_rf(path)
+end

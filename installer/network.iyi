@@ -1,0 +1,372 @@
+module installer/network
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/http::{HTTP, Response}
+import std/json::{JSON, Any}
+import std/regex::{Regex}
+import std/uri::{URI}
+import installer/model::{AppError, GitHost, ReleaseAsset, ReleaseInfo, RepoEntry, parse_i64, substring_after_last, substring_before, trim_end_char}
+import installer/platform::{get_env}
+
+USER_AGENT    = "release-installer-iyi/1.0"
+MD_LINK_REGEX = Regex.compile("\\[([^\\]]+)\\]\\(([^)\\s]+)\\)")
+
+pub trait ReleaseApiClient
+  abstract def fetch_latest_release(repo : RepoEntry) : ReleaseInfo | AppError
+  abstract def download_asset(
+    asset : ReleaseAsset,
+    destination_path : String,
+    repo_host : GitHost?,
+    on_progress : Proc(Int64, Int64?, Nil),
+  ) : String | AppError
+end
+
+pub class HttpReleaseClient
+  getter github_api_base : String
+  @env_provider : Proc(String, String?)
+
+  def initialize(
+    @github_api_base : String = "https://api.github.com",
+    @env_provider : Proc(String, String?) = ->(name : String) { get_env(name) },
+  )
+  end
+
+  private def lookup_token(env_name : String) : String?
+    val = @env_provider.call(env_name)
+    return nil if val.nil?
+    val.strip.empty? ? nil : val
+  end
+
+  private def fetch_github_latest(repo : RepoEntry) : ReleaseInfo | AppError
+    token = lookup_token("GITHUB_TOKEN")
+    api_base = trim_end_char(@github_api_base, '/')
+    latest_url = "#{api_base}/repos/#{repo.owner_path}/releases/latest"
+
+    headers = {
+      "Accept"               => "application/vnd.github+json",
+      "User-Agent"           => USER_AGENT,
+      "X-GitHub-Api-Version" => "2022-11-28",
+    }
+    headers["Authorization"] = "Bearer #{token}" if token
+
+    res = HTTP.get(latest_url, headers)
+    unless res.is_a?(Response)
+      return AppError.new("GitHub bağlantı hatası: #{res.message}")
+    end
+
+    if res.status == 200
+      return parse_github_release_json(res.body)
+    elsif res.status == 404
+      # Fallback to the most recent release (e.g. if repo only publishes prereleases)
+      list_url = "#{api_base}/repos/#{repo.owner_path}/releases?per_page=1"
+      fb = HTTP.get(list_url, headers)
+      unless fb.is_a?(Response)
+        return AppError.new("GitHub bağlantı hatası: #{fb.message}")
+      end
+      if fb.status != 200
+        return AppError.new("GitHub release bulunamadı (#{fb.status}): #{repo.owner_path}")
+      end
+      return parse_github_release_list_json(fb.body, repo.owner_path)
+    elsif res.status == 403 || res.status == 429
+      return AppError.new(
+        "GitHub API rate limit veya yetki hatası (#{res.status}). " +
+        "GITHUB_TOKEN ortam değişkenini tanımlayabilirsiniz.",
+      )
+    else
+      snippet = res.body.bytesize > 200 ? res.body[0, 200] : res.body
+      return AppError.new("GitHub API hatası (#{res.status}): #{snippet}")
+    end
+  end
+
+  private def fetch_gitlab_latest(repo : RepoEntry) : ReleaseInfo | AppError
+    token = lookup_token("GITLAB_TOKEN")
+    encoded_project = URI.encode_path_segment(repo.owner_path)
+    base = trim_end_char(repo.base_url, '/')
+    api_url = "#{base}/api/v4/projects/#{encoded_project}/releases?per_page=1"
+
+    headers = {
+      "Accept"     => "application/json",
+      "User-Agent" => USER_AGENT,
+    }
+    headers["PRIVATE-TOKEN"] = token if token
+
+    res = HTTP.get(api_url, headers)
+    unless res.is_a?(Response)
+      return AppError.new("GitLab bağlantı hatası: #{res.message}")
+    end
+
+    if res.status != 200
+      snippet = res.body.bytesize > 200 ? res.body[0, 200] : res.body
+      return AppError.new("GitLab API hatası (#{res.status}) [#{repo.owner_path}]: #{snippet}")
+    end
+
+    parse_gitlab_release_list_json(repo, res.body)
+  end
+
+  private def do_fetch_latest(repo : RepoEntry) : ReleaseInfo | AppError
+    case repo.host
+    in GitHost::GitHub then fetch_github_latest(repo)
+    in GitHost::GitLab then fetch_gitlab_latest(repo)
+    end
+  end
+
+  private def do_download_asset(
+    asset : ReleaseAsset,
+    destination_path : String,
+    repo_host : GitHost?,
+    on_progress : Proc(Int64, Int64?, Nil),
+  ) : String | AppError
+    parent = File.dirname(destination_path)
+    if !parent.empty? && parent != "." && parent != destination_path
+      Dir.mkdir_p(parent)
+    end
+
+    headers = {"User-Agent" => USER_AGENT}
+    if repo_host == GitHost::GitHub
+      gh_token = lookup_token("GITHUB_TOKEN")
+      if gh_token && asset.download_url.includes?("api.github.com")
+        headers["Authorization"] = "Bearer #{gh_token}"
+      end
+    elsif repo_host == GitHost::GitLab
+      gl_token = lookup_token("GITLAB_TOKEN")
+      headers["PRIVATE-TOKEN"] = gl_token if gl_token
+    end
+
+    result = HTTP.open("GET", asset.download_url, headers, decompress: false) do |resp|
+      if resp.status < 200 || resp.status > 299
+        next AppError.new("İndirme başarısız (#{resp.status}): #{asset.download_url}")
+      end
+
+      header_len = resp.header("Content-Length")
+      total_bytes : Int64? = header_len ? parse_i64(header_len) : nil
+      total_bytes = asset.size_bytes if total_bytes.nil?
+
+      downloaded = 0_i64
+      io_err : AppError? = nil
+      out_file = File.open(destination_path, "wb")
+      defer out_file.close
+
+      while true
+        piece = resp.body_io.read(65536)
+        if piece.is_a?(String)
+          break if piece.bytesize == 0
+          out_file.write(piece)
+          downloaded = downloaded + piece.bytesize.to_i64
+          on_progress.call(downloaded, total_bytes)
+        else
+          io_err = AppError.new("İndirme akış hatası: #{piece.message}")
+          break
+        end
+      end
+      out_file.flush
+
+      if err = io_err
+        err
+      else
+        destination_path
+      end
+    end
+
+    if result.is_a?(String)
+      result
+    elsif result.is_a?(AppError)
+      result
+    else
+      AppError.new("İndirme bağlantı hatası: #{result.message}")
+    end
+  end
+end
+
+impl ReleaseApiClient for HttpReleaseClient
+  def fetch_latest_release(repo : RepoEntry) : ReleaseInfo | AppError
+    do_fetch_latest(repo)
+  end
+
+  def download_asset(
+    asset : ReleaseAsset,
+    destination_path : String,
+    repo_host : GitHost?,
+    on_progress : Proc(Int64, Int64?, Nil),
+  ) : String | AppError
+    do_download_asset(asset, destination_path, repo_host, on_progress)
+  end
+end
+
+pub def parse_github_release_json(body : String) : ReleaseInfo | AppError
+  doc = JSON.parse?(body)
+  return AppError.new("Geçersiz GitHub release JSON yanıtı") if doc.nil?
+  decode_github_release_obj(doc)
+end
+
+pub def parse_github_release_list_json(body : String, owner_path : String) : ReleaseInfo | AppError
+  doc = JSON.parse?(body)
+  return AppError.new("Geçersiz GitHub release liste JSON yanıtı") if doc.nil?
+  arr = doc.as_a?
+  return AppError.new("GitHub reposunda yayınlanmış release yok: #{owner_path}") if arr.nil? || arr.empty?
+  decode_github_release_obj(arr[0])
+end
+
+def json_str(obj : Hash(String, Any), key : String) : String?
+  node = obj[key]?
+  node ? node.as_s? : nil
+end
+
+def json_i64(obj : Hash(String, Any), key : String) : Int64?
+  node = obj[key]?
+  node ? node.as_i64? : nil
+end
+
+def json_bool(obj : Hash(String, Any), key : String) : Bool?
+  node = obj[key]?
+  node ? node.as_bool? : nil
+end
+
+def decode_github_release_obj(node : Any) : ReleaseInfo | AppError
+  obj = node.as_h?
+  return AppError.new("Geçersiz GitHub release nesnesi") if obj.nil?
+
+  tag_name = json_str(obj, "tag_name")
+  return AppError.new("GitHub release içinde 'tag_name' eksik") if tag_name.nil?
+
+  raw_name = json_str(obj, "name")
+  name = (raw_name && !raw_name.strip.empty?) ? raw_name : tag_name
+  html_url = json_str(obj, "html_url")
+  published_at = json_str(obj, "published_at")
+  is_prerelease = json_bool(obj, "prerelease") || false
+
+  assets = [] of ReleaseAsset
+  if assets_node = obj["assets"]?
+    if assets_arr = assets_node.as_a?
+      assets_arr.each do |a_node|
+        if a_obj = a_node.as_h?
+          a_name = json_str(a_obj, "name")
+          a_url = json_str(a_obj, "browser_download_url")
+          a_size = json_i64(a_obj, "size")
+          if a_name && a_url
+            assets << ReleaseAsset.new(a_name, a_url, a_size)
+          end
+        end
+      end
+    end
+  end
+
+  ReleaseInfo.new(
+    tag_name: tag_name,
+    name: name,
+    html_url: html_url,
+    published_at: published_at,
+    is_prerelease: is_prerelease,
+    assets: assets,
+  )
+end
+
+pub def parse_gitlab_release_list_json(repo : RepoEntry, body : String) : ReleaseInfo | AppError
+  doc = JSON.parse?(body)
+  return AppError.new("Geçersiz GitLab release JSON yanıtı") if doc.nil?
+  arr = doc.as_a?
+  return AppError.new("GitLab projesinde yayınlanmış release yok: #{repo.owner_path}") if arr.nil? || arr.empty?
+
+  obj = arr[0].as_h?
+  return AppError.new("Geçersiz GitLab release nesnesi") if obj.nil?
+
+  tag_name = json_str(obj, "tag_name")
+  return AppError.new("GitLab release içinde 'tag_name' eksik") if tag_name.nil?
+
+  raw_name = json_str(obj, "name")
+  name = (raw_name && !raw_name.strip.empty?) ? raw_name : tag_name
+  released_at = json_str(obj, "released_at")
+  upcoming = json_bool(obj, "upcoming_release") || false
+
+  self_link : String? = nil
+  if links_node = obj["_links"]?
+    if links_obj = links_node.as_h?
+      self_link = json_str(links_obj, "self")
+    end
+  end
+  html_url = self_link || "#{repo.web_url}/-/releases/#{tag_name}"
+
+  assets = collect_gitlab_assets(repo, obj)
+
+  ReleaseInfo.new(
+    tag_name: tag_name,
+    name: name,
+    html_url: html_url,
+    published_at: released_at,
+    is_prerelease: upcoming,
+    assets: assets,
+  )
+end
+
+def collect_gitlab_assets(repo : RepoEntry, obj : Hash(String, Any)) : Array(ReleaseAsset)
+  result = [] of ReleaseAsset
+  seen_urls = {} of String => Bool
+
+  if assets_node = obj["assets"]?
+    if assets_obj = assets_node.as_h?
+      if links_node = assets_obj["links"]?
+        if links_arr = links_node.as_a?
+          links_arr.each do |l_node|
+            if l_obj = l_node.as_h?
+              l_name = json_str(l_obj, "name") || ""
+              direct = json_str(l_obj, "direct_asset_url")
+              raw_url = json_str(l_obj, "url") || ""
+              url = (direct && !direct.strip.empty?) ? direct : raw_url
+              if !url.strip.empty? && !seen_urls.has_key?(url)
+                seen_urls[url] = true
+                file_name = resolve_asset_name(l_name, url)
+                result << ReleaseAsset.new(file_name, url, nil)
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  # Also scan release markdown description for uploaded package links (/uploads/... or direct URLs)
+  desc = json_str(obj, "description") || ""
+  if !desc.strip.empty?
+    base_clean = trim_end_char(repo.base_url, '/')
+    MD_LINK_REGEX.each_match(desc) do |m|
+      label = (m[1]? || "").strip
+      raw_link = (m[2]? || "").strip
+      resolved_url = if raw_link.starts_with?("http://") || raw_link.starts_with?("https://")
+                       raw_link
+                     elsif raw_link.starts_with?("/uploads/")
+                       "#{repo.web_url}#{raw_link}"
+                     elsif raw_link.starts_with?("/")
+                       "#{base_clean}#{raw_link}"
+                     else
+                       ""
+                     end
+      next if resolved_url.empty?
+
+      file_name = resolve_asset_name(label, resolved_url)
+      lower = file_name.downcase
+      if has_known_package_ext?(lower) && !seen_urls.has_key?(resolved_url)
+        seen_urls[resolved_url] = true
+        result << ReleaseAsset.new(file_name, resolved_url, nil)
+      end
+    end
+  end
+
+  result
+end
+
+def has_known_package_ext?(lower : String) : Bool
+  lower.ends_with?(".dmg") || lower.ends_with?(".exe") || lower.ends_with?(".appimage")
+end
+
+def resolve_asset_name(label : String, url : String) : String
+  url_file = substring_after_last(substring_before(substring_before(url, "?"), "#"), '/')
+  if has_known_package_ext?(label.downcase)
+    label
+  elsif has_known_package_ext?(url_file.downcase)
+    url_file
+  elsif !label.strip.empty?
+    label
+  else
+    url_file
+  end
+end

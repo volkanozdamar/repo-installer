@@ -1,0 +1,301 @@
+module installer/package_installer
+
+import installer/model::{AppError, CommandResult, PlatformOs, RepoEntry, SystemEnvironment}
+import installer/platform::{copy_file, current_time_ms, delete_recursively, ensure_dir, join_path, list_dir_children, make_executable, path_exists?, run_command, write_text_file}
+
+pub struct InstallSuccess
+  getter install_path : String
+  getter is_virtual_path : Bool
+  getter details : String?
+
+  def initialize(
+    @install_path : String,
+    @is_virtual_path : Bool = false,
+    @details : String? = nil,
+  )
+  end
+end
+
+pub trait PackageInstaller
+  abstract def install(
+    repo : RepoEntry,
+    downloaded_file_path : String,
+    asset_name : String,
+    env : SystemEnvironment,
+  ) : InstallSuccess | AppError
+end
+
+pub class DefaultPackageInstaller
+  @command_runner : Proc(Array(String), CommandResult)
+  @executable_marker : Proc(String, Bool)
+
+  def initialize(
+    @command_runner : Proc(Array(String), CommandResult) = ->(cmd : Array(String)) { run_command(cmd) },
+    @executable_marker : Proc(String, Bool) = ->(path : String) { make_executable(path) },
+  )
+  end
+
+  private def do_install(
+    repo : RepoEntry,
+    downloaded_file_path : String,
+    asset_name : String,
+    env : SystemEnvironment,
+  ) : InstallSuccess | AppError
+    case env.os
+    in PlatformOs::MacOS   then install_macos_dmg(downloaded_file_path, env)
+    in PlatformOs::Linux   then install_linux_appimage(repo, downloaded_file_path, asset_name, env)
+    in PlatformOs::Windows then install_windows_exe(repo, downloaded_file_path, asset_name, env)
+    in PlatformOs::Unknown then AppError.new("Desteklenmeyen işletim sistemi.")
+    end
+  end
+
+  private def install_macos_dmg(
+    dmg_path : String,
+    env : SystemEnvironment,
+  ) : InstallSuccess | AppError
+    mount_point = join_path(env.temp_dir, "release-installer-mount-#{current_time_ms}")
+    ensure_dir(mount_point)
+
+    attach = @command_runner.call([
+      "hdiutil",
+      "attach",
+      dmg_path,
+      "-nobrowse",
+      "-readonly",
+      "-mountpoint",
+      mount_point,
+    ])
+
+    unless attach.success?
+      delete_recursively(mount_point)
+      msg = attach.stderr.strip.empty? ? attach.stdout : attach.stderr
+      return AppError.new("DMG bağlanamadı (hdiutil attach): #{msg}")
+    end
+
+    defer begin
+      @command_runner.call(["hdiutil", "detach", mount_point, "-force"])
+      delete_recursively(mount_point)
+      delete_recursively(dmg_path)
+    end
+
+    entries = list_dir_children(mount_point)
+
+    app_name : String? = nil
+    entries.each do |entry|
+      if entry.downcase.ends_with?(".app")
+        app_name = entry
+        break
+      end
+    end
+
+    if app_name
+      target_base_dir = resolve_mac_applications_dir(env)
+      ensure_dir(target_base_dir)
+      src_app_path = join_path(mount_point, app_name)
+      dest_app_path = join_path(target_base_dir, app_name)
+
+      if path_exists?(dest_app_path)
+        rm_res = @command_runner.call(["rm", "-rf", dest_app_path])
+        unless rm_res.success?
+          return AppError.new("Mevcut uygulama silinemedi (#{dest_app_path}): #{rm_res.stderr}")
+        end
+      end
+
+      copy_res = @command_runner.call(["ditto", src_app_path, dest_app_path])
+      unless copy_res.success?
+        msg = copy_res.stderr.strip.empty? ? copy_res.stdout : copy_res.stderr
+        return AppError.new("Uygulama kopyalanamadı (ditto): #{msg}")
+      end
+
+      # Clear quarantine attribute if present so the installed app opens smoothly
+      @command_runner.call(["xattr", "-dr", "com.apple.quarantine", dest_app_path])
+
+      return InstallSuccess.new(
+        install_path: dest_app_path,
+        is_virtual_path: false,
+        details: "#{app_name} -> #{dest_app_path} kuruldu.",
+      )
+    end
+
+    # Fallback: check if DMG contains a .pkg installer
+    pkg_name : String? = nil
+    entries.each do |entry|
+      if entry.downcase.ends_with?(".pkg")
+        pkg_name = entry
+        break
+      end
+    end
+
+    if pkg_name
+      pkg_path = join_path(mount_point, pkg_name)
+      open_res = @command_runner.call(["open", "-W", pkg_path])
+      unless open_res.success?
+        return AppError.new("PKG yükleyici açılamadı: #{open_res.stderr}")
+      end
+      return InstallSuccess.new(
+        install_path: "macos-pkg:#{pkg_name}",
+        is_virtual_path: true,
+        details: "PKG yükleyici çalıştırıldı: #{pkg_name}",
+      )
+    end
+
+    AppError.new("DMG içinde .app veya .pkg bulunamadı. İçerik: #{entries.join(", ")}")
+  end
+
+  private def resolve_mac_applications_dir(env : SystemEnvironment) : String
+    probe = "/Applications/.release-installer-write-test-#{current_time_ms}"
+    written = write_text_file(probe, "ok")
+    if written.is_a?(Nil)
+      delete_recursively(probe)
+      "/Applications"
+    else
+      join_path(env.home_dir, "Applications")
+    end
+  end
+
+  private def install_linux_appimage(
+    repo : RepoEntry,
+    downloaded_file_path : String,
+    asset_name : String,
+    env : SystemEnvironment,
+  ) : InstallSuccess | AppError
+    safe_name = sanitize_file_name(repo.display_name)
+    apps_dir = join_path(env.home_dir, "Applications")
+    ensure_dir(apps_dir)
+
+    dest_path = join_path(apps_dir, "#{safe_name}.AppImage")
+    cp_res = copy_file(downloaded_file_path, dest_path)
+    if cp_res.is_a?(AppError)
+      return AppError.new("AppImage kopyalanamadı: #{cp_res.message}")
+    end
+
+    unless @executable_marker.call(dest_path)
+      chmod_res = @command_runner.call(["chmod", "+x", dest_path])
+      unless chmod_res.success?
+        return AppError.new("chmod +x başarısız: #{chmod_res.stderr}")
+      end
+    end
+
+    # Create CLI symlink in ~/.local/bin
+    local_bin_dir = join_path(env.home_dir, ".local", "bin")
+    ensure_dir(local_bin_dir)
+    link_path = join_path(local_bin_dir, safe_name.downcase)
+    @command_runner.call(["ln", "-sf", dest_path, link_path])
+
+    # Create .desktop entry for desktop launcher integration
+    desktop_dir = join_path(join_path(env.home_dir, ".local", "share"), "applications")
+    ensure_dir(desktop_dir)
+    desktop_file = join_path(desktop_dir, "release-installer-#{safe_name.downcase}.desktop")
+    desktop_content = String.build do |sb|
+      sb << "[Desktop Entry]\n"
+      sb << "Type=Application\n"
+      sb << "Name=#{repo.display_name}\n"
+      sb << "Comment=Installed from #{repo.web_url}\n"
+      sb << "Exec=\"#{dest_path}\" %U\n"
+      sb << "Terminal=false\n"
+      sb << "Categories=Utility;\n"
+    end
+    write_text_file(desktop_file, desktop_content)
+
+    delete_recursively(downloaded_file_path)
+
+    InstallSuccess.new(
+      install_path: dest_path,
+      is_virtual_path: false,
+      details: "#{asset_name} -> #{dest_path} kuruldu ve çalıştırılabilir yapıldı.",
+    )
+  end
+
+  private def install_windows_exe(
+    repo : RepoEntry,
+    downloaded_file_path : String,
+    asset_name : String,
+    env : SystemEnvironment,
+  ) : InstallSuccess | AppError
+    lower = asset_name.downcase
+    is_portable = lower.includes?("portable") && !lower.includes?("setup") && !lower.includes?("install")
+
+    if is_portable
+      apps_dir = join_path(env.config_dir, "apps", sanitize_file_name(repo.display_name))
+      ensure_dir(apps_dir)
+      dest_path = join_path(apps_dir, asset_name)
+      cp_res = copy_file(downloaded_file_path, dest_path)
+      if cp_res.is_a?(AppError)
+        return AppError.new("Portable EXE kopyalanamadı: #{cp_res.message}")
+      end
+      delete_recursively(downloaded_file_path)
+      return InstallSuccess.new(
+        install_path: dest_path,
+        is_virtual_path: false,
+        details: "Portable uygulama #{dest_path} konumuna yerleştirildi.",
+      )
+    end
+
+    ps_escaped = escape_powershell_single_quote(downloaded_file_path)
+    ps_script = "$p = Start-Process -FilePath '#{ps_escaped}' -Wait -PassThru; " +
+                "if ($null -eq $p) { exit 1 } else { exit $p.ExitCode }"
+    exec_res = @command_runner.call(["powershell", "-NoProfile", "-Command", ps_script])
+    unless exec_res.success?
+      return AppError.new("Windows kurulum dosyası başarısız oldu (kod #{exec_res.exit_code}): #{exec_res.stderr}")
+    end
+
+    delete_recursively(downloaded_file_path)
+    InstallSuccess.new(
+      install_path: "windows-installer:#{repo.id}",
+      is_virtual_path: true,
+      details: "#{asset_name} kurulum sihirbazı tamamlandı.",
+    )
+  end
+end
+
+impl PackageInstaller for DefaultPackageInstaller
+  def install(
+    repo : RepoEntry,
+    downloaded_file_path : String,
+    asset_name : String,
+    env : SystemEnvironment,
+  ) : InstallSuccess | AppError
+    do_install(repo, downloaded_file_path, asset_name, env)
+  end
+end
+
+pub def sanitize_file_name(name : String) : String
+  cleaned = String.build do |sb|
+    i = 0
+    while i < name.bytesize
+      b = name.byte_at(i)
+      is_ok = (b >= 65_u8 && b <= 90_u8) ||
+              (b >= 97_u8 && b <= 122_u8) ||
+              (b >= 48_u8 && b <= 57_u8) ||
+              b == 46_u8 || b == 95_u8 || b == 45_u8
+      sb.write_byte(is_ok ? b : 45_u8)
+      i = i + 1
+    end
+  end
+
+  start_idx = 0
+  end_idx = cleaned.bytesize
+  while start_idx < end_idx && (cleaned.byte_at(start_idx) == 45_u8 || cleaned.byte_at(start_idx) == 46_u8)
+    start_idx = start_idx + 1
+  end
+  while end_idx > start_idx && (cleaned.byte_at(end_idx - 1) == 45_u8 || cleaned.byte_at(end_idx - 1) == 46_u8)
+    end_idx = end_idx - 1
+  end
+  trimmed = cleaned[start_idx, end_idx - start_idx]
+  trimmed.empty? ? "app" : trimmed
+end
+
+def escape_powershell_single_quote(text : String) : String
+  String.build do |sb|
+    i = 0
+    while i < text.bytesize
+      b = text.byte_at(i)
+      if b == 39_u8 # '\''
+        sb << "''"
+      else
+        sb.write_byte(b)
+      end
+      i = i + 1
+    end
+  end
+end

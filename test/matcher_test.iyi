@@ -1,0 +1,63 @@
+module test/matcher_test
+
+import installer/matcher::{select_best_asset}
+import installer/model::{CpuArch, PlatformOs, ReleaseAsset}
+
+SAMPLE_ASSETS = [
+  ReleaseAsset.new("MyApp-1.2.0-arm64.dmg", "https://example.com/arm64.dmg"),
+  ReleaseAsset.new("MyApp-1.2.0-x86_64.dmg", "https://example.com/x64.dmg"),
+  ReleaseAsset.new("MyApp-1.2.0-arm64.dmg.sha256", "https://example.com/arm64.dmg.sha256"),
+  ReleaseAsset.new("MyApp-1.2.0-Setup-x64.exe", "https://example.com/setup-x64.exe"),
+  ReleaseAsset.new("MyApp-1.2.0-Portable-x64.exe", "https://example.com/portable-x64.exe"),
+  ReleaseAsset.new("MyApp-Uninstall.exe", "https://example.com/uninstall.exe"),
+  ReleaseAsset.new("MyApp-1.2.0-x86_64.AppImage", "https://example.com/x64.AppImage"),
+  ReleaseAsset.new("MyApp-1.2.0-arm64.AppImage", "https://example.com/arm64.AppImage"),
+  ReleaseAsset.new("MyApp-1.2.0-x86_64.AppImage.zsync", "https://example.com/x64.AppImage.zsync"),
+]
+
+test "selects matching macOS DMG for arch" do
+  arm = select_best_asset(SAMPLE_ASSETS, PlatformOs::MacOS, CpuArch::Arm64)
+  assert arm != nil
+  if arm
+    assert_eq "MyApp-1.2.0-arm64.dmg", arm.asset.name
+  end
+
+  intel = select_best_asset(SAMPLE_ASSETS, PlatformOs::MacOS, CpuArch::X64)
+  assert intel != nil
+  if intel
+    assert_eq "MyApp-1.2.0-x86_64.dmg", intel.asset.name
+  end
+end
+
+test "selects Windows setup EXE and excludes uninstaller" do
+  win = select_best_asset(SAMPLE_ASSETS, PlatformOs::Windows, CpuArch::X64)
+  assert win != nil
+  if win
+    assert_eq "MyApp-1.2.0-Setup-x64.exe", win.asset.name
+  end
+
+  portable = select_best_asset(SAMPLE_ASSETS, PlatformOs::Windows, CpuArch::X64, custom_pattern: "Portable")
+  assert portable != nil
+  if portable
+    assert_eq "MyApp-1.2.0-Portable-x64.exe", portable.asset.name
+  end
+end
+
+test "selects Linux AppImage for arch and rejects incompatible arch" do
+  linux_x64 = select_best_asset(SAMPLE_ASSETS, PlatformOs::Linux, CpuArch::X64)
+  assert linux_x64 != nil
+  if linux_x64
+    assert_eq "MyApp-1.2.0-x86_64.AppImage", linux_x64.asset.name
+  end
+
+  only_arm = [ReleaseAsset.new("Tool-arm64.AppImage", "https://example.com/arm64.AppImage")]
+  assert_nil select_best_asset(only_arm, PlatformOs::Linux, CpuArch::X64)
+end
+
+test "falls back cleanly on invalid regex custom pattern" do
+  picked = select_best_asset(SAMPLE_ASSETS, PlatformOs::Windows, CpuArch::X64, custom_pattern: "[unclosed")
+  assert picked != nil
+  if picked
+    assert_eq "MyApp-1.2.0-Setup-x64.exe", picked.asset.name
+  end
+end

@@ -1,0 +1,20 @@
+module test/version_test
+
+import installer/version::{version_is_newer?}
+
+test "compares SemVer correctly" do
+  assert_eq true, version_is_newer?("v1.10.0", "v1.2.0")
+  assert_eq true, version_is_newer?("2.0.0", "v1.9.9")
+  assert_eq false, version_is_newer?("v1.2.0", "1.2.0")
+  assert_eq false, version_is_newer?("v1.1.9", "v1.2.0")
+end
+
+test "handles prereleases and non-numeric tags" do
+  assert_eq true, version_is_newer?("v1.0.0", "v1.0.0-rc.1")
+  assert_eq true, version_is_newer?("v1.0.0-rc.2", "v1.0.0-rc.1")
+  assert_eq true, version_is_newer?("v1.0.0-rc.1", "v1.0.0-beta.5")
+  assert_eq false, version_is_newer?("v1.0.0-beta.1", "v1.0.0")
+
+  assert_eq true, version_is_newer?("nightly-b", "nightly-a")
+  assert_eq false, version_is_newer?("nightly-a", "nightly-a")
+end

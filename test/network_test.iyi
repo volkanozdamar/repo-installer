@@ -1,0 +1,55 @@
+module test/network_test
+
+import installer/network::{parse_github_release_json, parse_gitlab_release_list_json}
+import installer/parser::{parse_repo}
+
+test "parses GitHub latest release JSON" do
+  payload = %({
+    "tag_name": "v2.3.1",
+    "name": "Release 2.3.1",
+    "html_url": "https://github.com/demo/app/releases/tag/v2.3.1",
+    "assets": [
+      {
+        "name": "Demo-2.3.1-arm64.dmg",
+        "browser_download_url": "https://github.com/demo/app/releases/download/v2.3.1/Demo-2.3.1-arm64.dmg",
+        "size": 1048576
+      }
+    ]
+  })
+
+  release = assert_ok { parse_github_release_json(payload) }
+  assert_eq "v2.3.1", release.tag_name
+  assert_eq "Release 2.3.1", release.name
+  assert_eq 1, release.assets.size
+  assert_eq "Demo-2.3.1-arm64.dmg", release.assets[0].name
+  assert_eq 1048576_i64, release.assets[0].size_bytes
+end
+
+test "parses GitLab release JSON including description upload links" do
+  payload = %([
+    {
+      "tag_name": "v1.4.0",
+      "name": "v1.4.0",
+      "description": "Linux: [App-1.4.0-x86_64.AppImage](/uploads/abc123/App-1.4.0-x86_64.AppImage)",
+      "assets": {
+        "links": [
+          {
+            "name": "App-1.4.0-arm64.dmg",
+            "url": "https://gitlab.com/team/desktop/-/packages/1/App-1.4.0-arm64.dmg",
+            "direct_asset_url": "https://gitlab.com/team/desktop/releases/v1.4.0/downloads/App-1.4.0-arm64.dmg"
+          }
+        ]
+      }
+    }
+  ])
+
+  repo = assert_ok { parse_repo("https://gitlab.com/team/desktop") }
+  release = assert_ok { parse_gitlab_release_list_json(repo, payload) }
+
+  assert_eq "v1.4.0", release.tag_name
+  assert_eq 2, release.assets.size
+  assert_eq "App-1.4.0-arm64.dmg", release.assets[0].name
+  assert_eq "https://gitlab.com/team/desktop/releases/v1.4.0/downloads/App-1.4.0-arm64.dmg", release.assets[0].download_url
+  assert_eq "App-1.4.0-x86_64.AppImage", release.assets[1].name
+  assert_eq "https://gitlab.com/team/desktop/uploads/abc123/App-1.4.0-x86_64.AppImage", release.assets[1].download_url
+end

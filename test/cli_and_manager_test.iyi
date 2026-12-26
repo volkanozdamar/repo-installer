@@ -1,0 +1,299 @@
+module test/cli_and_manager_test
+
+import installer/cli::{CliApp}
+import installer/manager::{ConsoleIO}
+import installer/model::{AppError, CpuArch, GitHost, PlatformOs, ReleaseAsset, ReleaseInfo, RepoEntry, SystemEnvironment}
+import installer/network::{ReleaseApiClient}
+import installer/package_installer::{InstallSuccess, PackageInstaller}
+import installer/platform::{current_time_ms, delete_recursively, detect_system_environment, join_path, path_exists?, write_text_file}
+import installer/storage::{StorageRepository}
+
+class FakeConsole
+  @answers : Array(String)
+  @cursor : Int32
+  @lines : Array(String)
+
+  def initialize(@answers : Array(String) = [] of String)
+    @cursor = 0
+    @lines = [] of String
+  end
+
+  def output : String
+    @lines.join("")
+  end
+
+  def append_line(message : String) : Nil
+    @lines << "#{message}\n"
+  end
+
+  def append_text(message : String) : Nil
+    @lines << message
+  end
+
+  def next_answer : String?
+    return nil if @cursor >= @answers.size
+    ans = @answers[@cursor]
+    @cursor = @cursor + 1
+    ans
+  end
+end
+
+impl ConsoleIO for FakeConsole
+  def write_line(message : String) : Nil
+    append_line(message)
+  end
+
+  def write_text(message : String) : Nil
+    append_text(message)
+  end
+
+  def read_line : String?
+    next_answer
+  end
+end
+
+class FakeReleaseClient
+  getter download_count : Int32
+  @releases : Hash(String, ReleaseInfo)
+
+  def initialize(@releases : Hash(String, ReleaseInfo))
+    @download_count = 0
+  end
+
+  def set_release(repo_id : String, info : ReleaseInfo) : Nil
+    @releases[repo_id] = info
+  end
+
+  def fetch_internal(repo : RepoEntry) : ReleaseInfo | AppError
+    info = @releases[repo.id]?
+    return AppError.new("Not found: #{repo.id}") if info.nil?
+    info
+  end
+
+  def download_internal(
+    asset : ReleaseAsset,
+    destination_path : String,
+    on_progress : Proc(Int64, Int64?, Nil),
+  ) : String | AppError
+    @download_count = @download_count + 1
+    written = write_text_file(destination_path, "fake-binary-#{asset.name}")
+    return written if written.is_a?(AppError)
+    on_progress.call(100_i64, 100_i64)
+    destination_path
+  end
+end
+
+impl ReleaseApiClient for FakeReleaseClient
+  def fetch_latest_release(repo : RepoEntry) : ReleaseInfo | AppError
+    fetch_internal(repo)
+  end
+
+  def download_asset(
+    asset : ReleaseAsset,
+    destination_path : String,
+    repo_host : GitHost?,
+    on_progress : Proc(Int64, Int64?, Nil),
+  ) : String | AppError
+    download_internal(asset, destination_path, on_progress)
+  end
+end
+
+class FakeInstaller
+  getter installed_names : Array(String)
+  @apps_root : String
+
+  def initialize(@apps_root : String)
+    @installed_names = [] of String
+  end
+
+  def install_internal(
+    repo : RepoEntry,
+    downloaded_file_path : String,
+    asset_name : String,
+  ) : InstallSuccess | AppError
+    @installed_names << asset_name
+    dest = join_path(@apps_root, "#{repo.display_name}.installed")
+    written = write_text_file(dest, asset_name)
+    return written if written.is_a?(AppError)
+    delete_recursively(downloaded_file_path)
+    InstallSuccess.new(install_path: dest, details: "Kuruldu: #{dest}")
+  end
+end
+
+impl PackageInstaller for FakeInstaller
+  def install(
+    repo : RepoEntry,
+    downloaded_file_path : String,
+    asset_name : String,
+    env : SystemEnvironment,
+  ) : InstallSuccess | AppError
+    install_internal(repo, downloaded_file_path, asset_name)
+  end
+end
+
+test "end-to-end add, install, check, update prompt, and remove" do
+  base_temp = join_path(detect_system_environment.temp_dir, "release-installer-iyi-test-#{current_time_ms}-1")
+  config_dir = join_path(base_temp, "config")
+  apps_dir = join_path(base_temp, "apps")
+  temp_dir = join_path(base_temp, "tmp")
+
+  defer delete_recursively(base_temp)
+
+  env = SystemEnvironment.new(
+    os: PlatformOs::MacOS,
+    arch: CpuArch::Arm64,
+    home_dir: base_temp,
+    config_dir: config_dir,
+    temp_dir: temp_dir,
+  )
+
+  releases = {} of String => ReleaseInfo
+  releases["github:acme/editor"] = ReleaseInfo.new(
+    tag_name: "v1.0.0",
+    name: "v1.0.0",
+    assets: [ReleaseAsset.new("Editor-1.0.0-arm64.dmg", "https://example.com/Editor-1.0.0-arm64.dmg", 1024_i64)],
+  )
+  fake_client = FakeReleaseClient.new(releases)
+  fake_installer = FakeInstaller.new(apps_dir)
+
+  # 1. Add repo via CLI
+  io1 = FakeConsole.new
+  cli = CliApp.new(env: env, io: io1, release_client: fake_client, installer: fake_installer)
+  cli.run(["add", "https://github.com/acme/editor"])
+  storage = StorageRepository.new(config_dir)
+  assert_eq 1, storage.load_repos.size
+
+  # 2. Check -> not installed yet -> automatically downloads & installs v1.0.0
+  cli.run(["check"])
+  assert_eq 1, fake_client.download_count
+  assert_eq ["Editor-1.0.0-arm64.dmg"], fake_installer.installed_names
+  installed_v1 = storage.get_installed_app("github:acme/editor")
+  assert installed_v1 != nil
+  if installed_v1
+    assert_eq "v1.0.0", installed_v1.version
+  end
+
+  # 3. Check again with same version -> up-to-date, no download
+  cli.run(["check"])
+  assert_eq 1, fake_client.download_count
+
+  # 4. New version v2.0.0 released -> user answers "h" (no) -> skipped
+  fake_client.set_release(
+    "github:acme/editor",
+    ReleaseInfo.new(
+      tag_name: "v2.0.0",
+      name: "v2.0.0",
+      assets: [ReleaseAsset.new("Editor-2.0.0-arm64.dmg", "https://example.com/Editor-2.0.0-arm64.dmg", 2048_i64)],
+    ),
+  )
+  decline_io = FakeConsole.new(["h"])
+  cli_decline = CliApp.new(env: env, io: decline_io, release_client: fake_client, installer: fake_installer)
+  cli_decline.run(["check"])
+  assert_eq 1, fake_client.download_count
+  after_decline = storage.get_installed_app("github:acme/editor")
+  assert after_decline != nil
+  if after_decline
+    assert_eq "v1.0.0", after_decline.version
+  end
+  assert_includes decline_io.output, "güncellensin mi?"
+
+  # 5. Same v2.0.0 -> user answers "e" (yes) -> downloads & updates to v2.0.0
+  approve_io = FakeConsole.new(["e"])
+  cli_approve = CliApp.new(env: env, io: approve_io, release_client: fake_client, installer: fake_installer)
+  cli_approve.run(["check"])
+  assert_eq 2, fake_client.download_count
+  after_approve = storage.get_installed_app("github:acme/editor")
+  assert after_approve != nil
+  if after_approve
+    assert_eq "v2.0.0", after_approve.version
+  end
+
+  # 6. Remove repo by index 1
+  cli.run(["remove", "1"])
+  assert_eq 0, storage.load_repos.size
+end
+
+test "export and import round-trip across JSON, TXT, modes, and interactive menu" do
+  base_temp = join_path(detect_system_environment.temp_dir, "release-installer-iyi-test-#{current_time_ms}-2")
+  config_dir1 = join_path(base_temp, "config1")
+  config_dir2 = join_path(base_temp, "config2")
+  temp_dir = join_path(base_temp, "tmp")
+  json_export_path = join_path(base_temp, "exports", "repos.json")
+  txt_export_path = join_path(base_temp, "exports", "repos.txt")
+
+  defer delete_recursively(base_temp)
+
+  env1 = SystemEnvironment.new(
+    os: PlatformOs::MacOS,
+    arch: CpuArch::Arm64,
+    home_dir: base_temp,
+    config_dir: config_dir1,
+    temp_dir: temp_dir,
+  )
+  env2 = env1.with_config_dir(config_dir2)
+  fake_client = FakeReleaseClient.new({} of String => ReleaseInfo)
+  fake_installer = FakeInstaller.new(join_path(base_temp, "apps"))
+
+  io1 = FakeConsole.new
+  cli1 = CliApp.new(env: env1, io: io1, release_client: fake_client, installer: fake_installer)
+
+  # Exporting when empty reports message and does not create file
+  cli1.run(["export", json_export_path])
+  assert_includes io1.output, "Kayıtlı repo yok"
+  assert_eq false, path_exists?(json_export_path)
+
+  # Add repos with custom name and pattern
+  cli1.run(["add", "https://github.com/acme/app1", "--name", "Acme One", "--pattern", "arm64"])
+  cli1.run(["add", "https://gitlab.com/team/app2"])
+
+  # Export as JSON and TXT
+  cli1.run(["export", json_export_path])
+  cli1.run(["export", txt_export_path])
+  assert_eq true, path_exists?(json_export_path)
+  assert_eq true, path_exists?(txt_export_path)
+
+  # Export to stdout ('-') with explicit --format txt
+  stdout_io = FakeConsole.new
+  cli_stdout = CliApp.new(env: env1, io: stdout_io, release_client: fake_client, installer: fake_installer)
+  cli_stdout.run(["export", "-", "--format", "txt"])
+  assert_includes stdout_io.output, "https://github.com/acme/app1 | arm64 | Acme One"
+  assert_includes stdout_io.output, "https://gitlab.com/team/app2"
+
+  # Import JSON into fresh config2
+  io2 = FakeConsole.new
+  cli2 = CliApp.new(env: env2, io: io2, release_client: fake_client, installer: fake_installer)
+  cli2.run(["import", json_export_path])
+  storage1 = StorageRepository.new(config_dir1)
+  storage2 = StorageRepository.new(config_dir2)
+  assert_eq storage1.load_repos, storage2.load_repos
+
+  # Modify app1 in a new TXT file and test --update vs default merge
+  updated_txt_path = join_path(base_temp, "exports", "updated.txt")
+  assert_ok { write_text_file(updated_txt_path, "https://github.com/acme/app1 | universal | Acme Renamed\nhttps://github.com/acme/app3\n") }
+
+  # Default merge keeps existing app1 unchanged and adds app3
+  cli2.run(["import", updated_txt_path])
+  assert_eq 3, storage2.load_repos.size
+  app1_after_merge = storage2.load_repos.select { |r| r.id == "github:acme/app1" }[0]
+  assert_eq "Acme One", app1_after_merge.display_name
+
+  # --update updates existing app1 metadata
+  cli2.run(["import", updated_txt_path, "--update"])
+  assert_eq 3, storage2.load_repos.size
+  app1_after_update = storage2.load_repos.select { |r| r.id == "github:acme/app1" }[0]
+  assert_eq "Acme Renamed", app1_after_update.display_name
+  assert_eq "universal", app1_after_update.asset_pattern
+
+  # --replace replaces entire saved list with TXT export (back to 2 original entries)
+  cli2.run(["import", txt_export_path, "--replace"])
+  assert_eq storage1.load_repos, storage2.load_repos
+
+  # Interactive menu: option 5 (export) and option 4 (import --replace)
+  menu_export_path = join_path(base_temp, "exports", "menu-export.json")
+  menu_io = FakeConsole.new(["5", menu_export_path, "4", updated_txt_path, "3", "0"])
+  menu_cli = CliApp.new(env: env2, io: menu_io, release_client: fake_client, installer: fake_installer)
+  menu_cli.run(["menu"])
+  assert_eq true, path_exists?(menu_export_path)
+  assert_eq 2, storage2.load_repos.size
+  assert_eq ["github:acme/app1", "github:acme/app3"], storage2.load_repos.map { |r| r.id }
+end

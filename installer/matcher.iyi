@@ -1,0 +1,230 @@
+module installer/matcher
+
+import std/regex::{Regex}
+import installer/model::{CpuArch, PlatformOs, ReleaseAsset}
+
+pub struct ScoredAsset
+  getter asset : ReleaseAsset
+  getter score : Int32
+  getter notes : Array(String)
+
+  def initialize(@asset : ReleaseAsset, @score : Int32, @notes : Array(String))
+  end
+end
+
+IGNORED_SUFFIXES = [
+  ".sha256",
+  ".sha512",
+  ".sha1",
+  ".md5",
+  ".sig",
+  ".asc",
+  ".zsync",
+  ".blockmap",
+  ".txt",
+  ".json",
+]
+
+ARM64_TOKENS      = ["arm64", "aarch64", "apple-silicon", "applesilicon", "apple_silicon", "m1", "m2", "m3"]
+X64_TOKENS        = ["x86_64", "x86-64", "amd64", "x64", "intel", "win64"]
+X86_LEGACY_TOKENS = ["i386", "i686", "ia32", "win32", "x86_32", "32bit", "32-bit"]
+UNIVERSAL_TOKENS  = ["universal", "all", "fat"]
+
+pub def find_matching_assets(
+  assets : Array(ReleaseAsset),
+  os : PlatformOs,
+  arch : CpuArch,
+  custom_pattern : String? = nil,
+) : Array(ScoredAsset)
+  ext = os.expected_extension
+  return [] of ScoredAsset if ext.empty?
+
+  scored = [] of ScoredAsset
+  assets.each do |asset|
+    name_lower = asset.name.downcase
+    ignored = false
+    IGNORED_SUFFIXES.each do |suf|
+      if name_lower.ends_with?(suf)
+        ignored = true
+        break
+      end
+    end
+    next if ignored
+    next unless name_lower.ends_with?(ext)
+
+    # Exclude uninstallers on Windows
+    if os == PlatformOs::Windows && (name_lower.includes?("uninstall") || name_lower.includes?("uninst"))
+      next
+    end
+
+    item = score_asset(asset, os, arch, custom_pattern)
+    scored << item if item
+  end
+
+  scored.sort_in_place do |a, b|
+    if a.score != b.score
+      b.score < a.score ? -1 : 1
+    elsif a.asset.name.size != b.asset.name.size
+      a.asset.name.size < b.asset.name.size ? -1 : 1
+    else
+      al = a.asset.name.downcase
+      bl = b.asset.name.downcase
+      al < bl ? -1 : (al > bl ? 1 : 0)
+    end
+  end
+
+  scored
+end
+
+pub def select_best_asset(
+  assets : Array(ReleaseAsset),
+  os : PlatformOs,
+  arch : CpuArch,
+  custom_pattern : String? = nil,
+) : ScoredAsset?
+  matches = find_matching_assets(assets, os, arch, custom_pattern)
+  matches.empty? ? nil : matches[0]
+end
+
+def score_asset(
+  asset : ReleaseAsset,
+  os : PlatformOs,
+  arch : CpuArch,
+  custom_pattern : String?,
+) : ScoredAsset?
+  name_lower = asset.name.downcase
+  score = 0
+  notes = [] of String
+
+  if custom_pattern && !custom_pattern.strip.empty?
+    if matches_custom_pattern?(asset.name, name_lower, custom_pattern)
+      score = score + 120
+      notes << "desen eşleşti"
+    else
+      score = score - 20
+    end
+  end
+
+  has_arm64 = contains_any_token?(name_lower, ARM64_TOKENS)
+  has_x64 = contains_any_token?(name_lower, X64_TOKENS)
+  has_x86_legacy = !has_x64 && contains_any_token?(name_lower, X86_LEGACY_TOKENS)
+  has_universal = contains_any_token?(name_lower, UNIVERSAL_TOKENS)
+
+  case arch
+  in CpuArch::Arm64
+    if has_arm64
+      score = score + 60
+      notes << "arm64"
+    elsif has_universal
+      score = score + 40
+      notes << "universal"
+    elsif !has_x64 && !has_x86_legacy
+      score = score + 20
+      notes << "mimari bağımsız"
+    elsif has_x64
+      if os == PlatformOs::MacOS
+        score = score - 30
+        notes << "x64 (Rosetta)"
+      else
+        return nil
+      end
+    else
+      return nil
+    end
+  in CpuArch::X64
+    if has_x64
+      score = score + 60
+      notes << "x86_64"
+    elsif has_universal
+      score = score + 40
+      notes << "universal"
+    elsif !has_arm64 && !has_x86_legacy
+      score = score + 20
+      notes << "mimari bağımsız"
+    elsif has_x86_legacy && os == PlatformOs::Windows
+      score = score - 10
+      notes << "32-bit fallback"
+    elsif has_arm64
+      return nil
+    else
+      return nil
+    end
+  in CpuArch::Unknown
+    score = score + 20 if has_universal
+  end
+
+  if os == PlatformOs::Windows
+    if name_lower.includes?("setup") || name_lower.includes?("installer")
+      score = score + 15
+      notes << "kurulum dosyası"
+    elsif name_lower.includes?("portable")
+      score = score + 5
+      notes << "portable"
+    end
+  end
+
+  ScoredAsset.new(asset, score, notes)
+end
+
+def matches_custom_pattern?(name : String, name_lower : String, pattern : String) : Bool
+  if looks_like_safe_regex?(pattern)
+    re = Regex.compile(pattern, Regex::Options::IGNORE_CASE)
+    !re.find(name).nil?
+  else
+    name_lower.includes?(pattern.downcase)
+  end
+end
+
+# Lightweight validation to ensure user-provided patterns with unbalanced brackets/parens
+# or unsupported regex constructs fall back cleanly to case-insensitive substring matching.
+def looks_like_safe_regex?(pattern : String) : Bool
+  return false if pattern.empty?
+  return false if pattern.includes?("(?=") || pattern.includes?("(?!") || pattern.includes?("(?<=") || pattern.includes?("(?<!")
+  paren_depth = 0
+  in_class = false
+  escaped = false
+  i = 0
+  while i < pattern.bytesize
+    b = pattern.byte_at(i)
+    if escaped
+      escaped = false
+    elsif b == 92_u8 # '\\'
+      escaped = true
+    elsif in_class
+      in_class = false if b == 93_u8 # ']'
+    else
+      if b == 91_u8 # '['
+        in_class = true
+      elsif b == 40_u8 # '('
+        paren_depth = paren_depth + 1
+      elsif b == 41_u8 # ')'
+        paren_depth = paren_depth - 1
+        return false if paren_depth < 0
+      elsif b == 42_u8 || b == 43_u8 || b == 63_u8 # * + ?
+        return false if i == 0
+      end
+    end
+    i = i + 1
+  end
+  !escaped && !in_class && paren_depth == 0
+end
+
+def ascii_alnum?(b : UInt8) : Bool
+  (b >= 48_u8 && b <= 57_u8) || (b >= 97_u8 && b <= 122_u8)
+end
+
+def contains_any_token?(text : String, tokens : Array(String)) : Bool
+  tokens.each do |token|
+    offset = 0
+    while offset <= text.bytesize - token.bytesize
+      found = text.byte_index(token, offset)
+      break if found.nil?
+      left_ok = found == 0 || !ascii_alnum?(text.byte_at(found - 1))
+      right_idx = found + token.bytesize
+      right_ok = right_idx >= text.bytesize || !ascii_alnum?(text.byte_at(right_idx))
+      return true if left_ok && right_ok
+      offset = found + 1
+    end
+  end
+  false
+end

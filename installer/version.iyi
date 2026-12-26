@@ -1,0 +1,109 @@
+module installer/version
+
+import std/regex::{Regex}
+import installer/model::{parse_i64, substring_before}
+
+struct ParsedVersion
+  getter numbers : Array(Int64)
+  getter prerelease : Array(String)
+
+  def initialize(@numbers : Array(Int64), @prerelease : Array(String))
+  end
+
+  def compare_to(other : ParsedVersion) : Int32
+    max_len = @numbers.size > other.numbers.size ? @numbers.size : other.numbers.size
+    i = 0
+    while i < max_len
+      a = i < @numbers.size ? @numbers[i] : 0_i64
+      b = i < other.numbers.size ? other.numbers[i] : 0_i64
+      return -1 if a < b
+      return 1 if a > b
+      i = i + 1
+    end
+
+    # Stable release (empty prerelease) is newer than any prerelease
+    return 0 if @prerelease.empty? && other.prerelease.empty?
+    return 1 if @prerelease.empty?
+    return -1 if other.prerelease.empty?
+
+    pre_max = @prerelease.size > other.prerelease.size ? @prerelease.size : other.prerelease.size
+    j = 0
+    while j < pre_max
+      return -1 if j >= @prerelease.size
+      return 1 if j >= other.prerelease.size
+      a_str = @prerelease[j]
+      b_str = other.prerelease[j]
+      a_num = parse_i64(a_str)
+      b_num = parse_i64(b_str)
+
+      cmp = if a_num && b_num
+              a_num < b_num ? -1 : (a_num > b_num ? 1 : 0)
+            elsif a_num
+              -1
+            elsif b_num
+              1
+            else
+              a_low = a_str.downcase
+              b_low = b_str.downcase
+              a_low < b_low ? -1 : (a_low > b_low ? 1 : 0)
+            end
+      return cmp if cmp != 0
+      j = j + 1
+    end
+
+    0
+  end
+end
+
+VERSION_REGEX = Regex.compile("(\\d+(?:\\.\\d+)*)(?:-([0-9A-Za-z.\\-]+))?")
+
+def parse_version(tag : String) : ParsedVersion?
+  cleaned = substring_before(tag.strip, "+")
+  m = VERSION_REGEX.match(cleaned)
+  return nil if m.nil?
+
+  num_part = m[1]?
+  return nil if num_part.nil?
+
+  nums = [] of Int64
+  num_part.split('.').each do |part|
+    val = parse_i64(part)
+    nums << val if val
+  end
+  return nil if nums.empty?
+
+  pre = [] of String
+  pre_raw = m[2]?
+  if pre_raw && !pre_raw.strip.empty?
+    pre_raw.split('.').each do |dot_seg|
+      dot_seg.split('-').each do |seg|
+        pre << seg unless seg.empty?
+      end
+    end
+  end
+
+  ParsedVersion.new(nums, pre)
+end
+
+# Compares two release tags.
+# Returns > 0 if latest is newer than installed, 0 if equal, < 0 if older.
+# Falls back to exact inequality check when tags cannot be parsed as numeric versions.
+pub def compare_versions(latest : String, installed : String) : Int32
+  norm_latest = latest.strip
+  norm_installed = installed.strip
+  return 0 if norm_latest.downcase == norm_installed.downcase
+
+  parsed_latest = parse_version(norm_latest)
+  parsed_installed = parse_version(norm_installed)
+
+  if parsed_latest && parsed_installed
+    parsed_latest.compare_to(parsed_installed)
+  else
+    # Non-numeric tag changed (e.g. nightly / date hash) -> treat latest as newer
+    1
+  end
+end
+
+pub def version_is_newer?(latest : String, installed : String) : Bool
+  compare_versions(latest, installed) > 0
+end

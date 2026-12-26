@@ -1,0 +1,325 @@
+module installer/manager
+
+import installer/matcher::{select_best_asset}
+import installer/model::{AppError, InstalledApp, ReleaseAsset, ReleaseInfo, RepoEntry, SystemEnvironment}
+import installer/network::{ReleaseApiClient}
+import installer/package_installer::{InstallSuccess, PackageInstaller}
+import installer/platform::{current_time_ms, delete_recursively, ensure_dir, join_path}
+import installer/storage::{StorageRepository}
+import installer/version::{version_is_newer?}
+
+pub trait ConsoleIO
+  abstract def write_line(message : String) : Nil
+  abstract def write_text(message : String) : Nil
+  abstract def read_line : String?
+end
+
+pub struct StdConsoleIO
+  def initialize
+  end
+end
+
+impl ConsoleIO for StdConsoleIO
+  def write_line(message : String) : Nil
+    puts message
+  end
+
+  def write_text(message : String) : Nil
+    print message
+    STDOUT.flush
+  end
+
+  def read_line : String?
+    STDIN.read_line(chomp: true)
+  end
+end
+
+pub struct SyncSummary
+  getter installed_count : Int32
+  getter updated_count : Int32
+  getter up_to_date_count : Int32
+  getter skipped_count : Int32
+  getter no_asset_count : Int32
+  getter failed_count : Int32
+
+  def initialize(
+    @installed_count : Int32 = 0,
+    @updated_count : Int32 = 0,
+    @up_to_date_count : Int32 = 0,
+    @skipped_count : Int32 = 0,
+    @no_asset_count : Int32 = 0,
+    @failed_count : Int32 = 0,
+  )
+  end
+end
+
+pub class ReleaseManager
+  @storage : StorageRepository
+  @release_client : ReleaseApiClient
+  @installer : PackageInstaller
+  @env : SystemEnvironment
+  @io : ConsoleIO
+
+  def initialize(
+    @storage : StorageRepository,
+    @release_client : ReleaseApiClient,
+    @installer : PackageInstaller,
+    @env : SystemEnvironment,
+    @io : ConsoleIO,
+  )
+  end
+
+  pub def sync_repos(
+    repos : Array(RepoEntry),
+    dry_run : Bool = false,
+    auto_approve_updates : Bool = false,
+  ) : SyncSummary
+    if repos.empty?
+      @io.write_line("Liste boş. Önce 'add' komutuyla GitHub veya GitLab reposu ekleyin.")
+      return SyncSummary.new
+    end
+
+    @io.write_line("Sistem: #{@env.os.display_name} (#{@env.arch.display_name}) | Aranan paket türü: #{@env.os.expected_extension}")
+    @io.write_line("Toplam #{repos.size} repo kontrol ediliyor...")
+    @io.write_line("")
+
+    installed_count = 0
+    updated_count = 0
+    up_to_date_count = 0
+    skipped_count = 0
+    no_asset_count = 0
+    failed_count = 0
+
+    idx = 0
+    while idx < repos.size
+      repo = repos[idx]
+      @io.write_line("[#{idx + 1}/#{repos.size}] #{repo.display_name} (#{repo.web_url})")
+
+      release_res = @release_client.fetch_latest_release(repo)
+      if release_res.is_a?(AppError)
+        @io.write_line("  ✗ Release bilgisi alınamadı: #{release_res.message}")
+        failed_count = failed_count + 1
+        @io.write_line("")
+        idx = idx + 1
+        next
+      end
+
+      release = release_res
+      best_scored = select_best_asset(
+        assets: release.assets,
+        os: @env.os,
+        arch: @env.arch,
+        custom_pattern: repo.asset_pattern,
+      )
+
+      if best_scored.nil?
+        available = format_available_assets(release.assets)
+        @io.write_line(
+          "  ⚠ Son sürüm (#{release.tag_name}) içinde #{@env.os.display_name}/#{@env.arch.display_name} " +
+          "için uygun #{@env.os.expected_extension} dosyası bulunamadı.",
+        )
+        @io.write_line("    Mevcut dosyalar: #{available}")
+        no_asset_count = no_asset_count + 1
+        @io.write_line("")
+        idx = idx + 1
+        next
+      end
+
+      asset = best_scored.asset
+      size_bytes = asset.size_bytes
+      size_label = size_bytes ? " (#{format_bytes(size_bytes)})" : ""
+      notes_label = best_scored.notes.empty? ? "" : " [#{best_scored.notes.join(", ")}]"
+
+      installed = @storage.get_installed_app(repo.id)
+      if installed
+        unless version_is_newer?(release.tag_name, installed.version)
+          @io.write_line("  ✓ Zaten güncel: #{installed.version} (#{installed.install_path})")
+          up_to_date_count = up_to_date_count + 1
+          @io.write_line("")
+          idx = idx + 1
+          next
+        end
+
+        @io.write_line("  ⬆ Güncelleme mevcut: #{installed.version} -> #{release.tag_name}")
+        @io.write_line("    Dosya: #{asset.name}#{size_label}#{notes_label}")
+
+        if dry_run
+          @io.write_line("  [dry-run] Güncelleme sorulacak ve onaylanırsa indirilecekti.")
+          skipped_count = skipped_count + 1
+          @io.write_line("")
+          idx = idx + 1
+          next
+        end
+
+        should_update = auto_approve_updates || ask_confirmation(
+          "  '#{repo.display_name}' güncellensin mi? (#{installed.version} -> #{release.tag_name}) [e/H]: ",
+        )
+
+        unless should_update
+          @io.write_line("  → Güncelleme atlandı.")
+          skipped_count = skipped_count + 1
+          @io.write_line("")
+          idx = idx + 1
+          next
+        end
+
+        if download_and_install(repo, release.tag_name, asset)
+          updated_count = updated_count + 1
+        else
+          failed_count = failed_count + 1
+        end
+        @io.write_line("")
+      else
+        @io.write_line("  • Kurulu değil. Son sürüm: #{release.tag_name}")
+        @io.write_line("    Dosya: #{asset.name}#{size_label}#{notes_label}")
+
+        if dry_run
+          @io.write_line("  [dry-run] İndirilip kurulacaktı.")
+          skipped_count = skipped_count + 1
+          @io.write_line("")
+          idx = idx + 1
+          next
+        end
+
+        if download_and_install(repo, release.tag_name, asset)
+          installed_count = installed_count + 1
+        else
+          failed_count = failed_count + 1
+        end
+        @io.write_line("")
+      end
+
+      idx = idx + 1
+    end
+
+    summary = SyncSummary.new(
+      installed_count: installed_count,
+      updated_count: updated_count,
+      up_to_date_count: up_to_date_count,
+      skipped_count: skipped_count,
+      no_asset_count: no_asset_count,
+      failed_count: failed_count,
+    )
+
+    @io.write_line("─── Özet ───")
+    @io.write_line(
+      "Yeni kurulum: #{summary.installed_count} | Güncellenen: #{summary.updated_count} | " +
+      "Güncel: #{summary.up_to_date_count} | Atlanan: #{summary.skipped_count} | " +
+      "Uygun paket yok: #{summary.no_asset_count} | Hata: #{summary.failed_count}",
+    )
+    summary
+  end
+
+  private def download_and_install(
+    repo : RepoEntry,
+    tag_name : String,
+    asset : ReleaseAsset,
+  ) : Bool
+    downloads_dir = join_path(@env.temp_dir, "release-installer-downloads")
+    ensure_dir(downloads_dir)
+    safe_asset_file = sanitize_asset_filename(asset.name)
+    download_path = join_path(downloads_dir, "#{current_time_ms}-#{safe_asset_file}")
+
+    @io.write_text("  ↓ İndiriliyor: #{asset.name}...")
+    last_bucket = -1
+    io_ref = @io
+    asset_name = asset.name
+
+    progress_cb = ->(downloaded : Int64, total : Int64?) do
+      if total && total > 0_i64
+        pct_i64 = (downloaded * 100_i64) // total
+        pct = pct_i64 < 0_i64 ? 0 : (pct_i64 > 100_i64 ? 100 : pct_i64.to_i32)
+        bucket = pct // 10
+        if bucket != last_bucket
+          last_bucket = bucket
+          io_ref.write_text("\r  ↓ İndiriliyor: #{asset_name} (#{pct}% - #{format_bytes(downloaded)} / #{format_bytes(total)})")
+        end
+      end
+      nil
+    end
+
+    dl_res = @release_client.download_asset(asset, download_path, repo.host, progress_cb)
+    @io.write_line("")
+
+    if dl_res.is_a?(AppError)
+      @io.write_line("  ✗ İndirme hatası: #{dl_res.message}")
+      delete_recursively(download_path)
+      return false
+    end
+
+    downloaded_file = dl_res
+    @io.write_line("  ⚙ Kuruluyor...")
+    outcome = @installer.install(repo, downloaded_file, asset.name, @env)
+    case outcome
+    in InstallSuccess
+      @storage.record_installed_app(
+        InstalledApp.new(
+          repo_id: repo.id,
+          version: tag_name,
+          asset_name: asset.name,
+          install_path: outcome.install_path,
+          installed_at_epoch_ms: current_time_ms,
+          is_virtual_path: outcome.is_virtual_path,
+        ),
+      )
+      @io.write_line("  ✓ Kurulum tamamlandı: #{outcome.details || outcome.install_path}")
+      true
+    in AppError
+      @io.write_line("  ✗ Kurulum başarısız: #{outcome.message}")
+      delete_recursively(downloaded_file)
+      false
+    end
+  end
+
+  private def ask_confirmation(prompt : String) : Bool
+    @io.write_text(prompt)
+    raw = @io.read_line
+    return false if raw.nil?
+    answer = raw.strip.downcase
+    answer == "e" || answer == "evet" || answer == "y" || answer == "yes"
+  end
+end
+
+def format_available_assets(assets : Array(ReleaseAsset)) : String
+  return "yok" if assets.empty?
+  names = [] of String
+  limit = assets.size < 6 ? assets.size : 6
+  i = 0
+  while i < limit
+    names << assets[i].name
+    i = i + 1
+  end
+  extra = assets.size > 6 ? " (+#{assets.size - 6} daha)" : ""
+  names.join(", ") + extra
+end
+
+def sanitize_asset_filename(name : String) : String
+  String.build do |sb|
+    i = 0
+    while i < name.bytesize
+      b = name.byte_at(i)
+      is_ok = (b >= 65_u8 && b <= 90_u8) ||
+              (b >= 97_u8 && b <= 122_u8) ||
+              (b >= 48_u8 && b <= 57_u8) ||
+              b == 46_u8 || b == 95_u8 || b == 45_u8
+      sb.write_byte(is_ok ? b : 95_u8)
+      i = i + 1
+    end
+  end
+end
+
+pub def format_bytes(bytes : Int64) : String
+  gb_div = 1024_i64 * 1024_i64 * 1024_i64
+  mb_div = 1024_i64 * 1024_i64
+  if bytes >= gb_div
+    tenths = (bytes * 10_i64) // gb_div
+    "#{tenths // 10_i64}.#{tenths % 10_i64} GB"
+  elsif bytes >= mb_div
+    tenths = (bytes * 10_i64) // mb_div
+    "#{tenths // 10_i64}.#{tenths % 10_i64} MB"
+  elsif bytes >= 1024_i64
+    "#{bytes // 1024_i64} KB"
+  else
+    "#{bytes} B"
+  end
+end

@@ -6,7 +6,7 @@ plugins {
 }
 
 group = "com.installer"
-version = "1.0.0"
+version = (project.findProperty("appVersion")?.toString()?.takeIf { it.isNotBlank() }) ?: "1.0.0"
 
 val ktorVersion = "3.6.3"
 val coroutinesVersion = "1.11.0"
@@ -127,4 +127,76 @@ tasks.register<Jar>("jvmFatJar") {
             .filter { it.name.endsWith(".jar") }
             .map { zipTree(it) }
     })
+}
+
+tasks.register<Exec>("packageMacosArm64Dmg") {
+    group = "distribution"
+    description = "Build macOS Apple Silicon (arm64) .dmg installer"
+    dependsOn("linkReleaseExecutableMacosArm64")
+    val appVersion = project.version.toString()
+    val binaryFile = layout.buildDirectory.file("bin/macosArm64/releaseExecutable/release-installer.kexe")
+    val outputDmg = layout.buildDirectory.file("dist/release-installer-$appVersion-macos-arm64.dmg")
+    inputs.file(binaryFile)
+    inputs.file(layout.projectDirectory.file("packaging/macos/package-dmg.sh"))
+    outputs.file(outputDmg)
+    commandLine(
+        "bash",
+        layout.projectDirectory.file("packaging/macos/package-dmg.sh").asFile.absolutePath,
+        appVersion,
+        "arm64",
+        binaryFile.get().asFile.absolutePath,
+        outputDmg.get().asFile.absolutePath,
+    )
+}
+
+tasks.register<Exec>("packageMacosX64Dmg") {
+    group = "distribution"
+    description = "Build macOS Intel (x64) .dmg installer"
+    dependsOn("linkReleaseExecutableMacosX64")
+    val appVersion = project.version.toString()
+    val binaryFile = layout.buildDirectory.file("bin/macosX64/releaseExecutable/release-installer.kexe")
+    val outputDmg = layout.buildDirectory.file("dist/release-installer-$appVersion-macos-x64.dmg")
+    inputs.file(binaryFile)
+    inputs.file(layout.projectDirectory.file("packaging/macos/package-dmg.sh"))
+    outputs.file(outputDmg)
+    commandLine(
+        "bash",
+        layout.projectDirectory.file("packaging/macos/package-dmg.sh").asFile.absolutePath,
+        appVersion,
+        "x64",
+        binaryFile.get().asFile.absolutePath,
+        outputDmg.get().asFile.absolutePath,
+    )
+}
+
+tasks.register<Copy>("packageWindowsPortableExe") {
+    group = "distribution"
+    description = "Package standalone Windows x64 portable .exe"
+    dependsOn("linkReleaseExecutableMingwX64")
+    val appVersion = project.version.toString()
+    from(layout.buildDirectory.file("bin/mingwX64/releaseExecutable/release-installer.exe"))
+    into(layout.buildDirectory.dir("dist"))
+    rename { "release-installer-$appVersion-windows-x64-portable.exe" }
+}
+
+tasks.register<Exec>("packageWindowsSetupExe") {
+    group = "distribution"
+    description = "Build Windows x64 Inno Setup installer .exe (runs on Windows)"
+    dependsOn("linkReleaseExecutableMingwX64")
+    val appVersion = project.version.toString()
+    val binaryFile = layout.buildDirectory.file("bin/mingwX64/releaseExecutable/release-installer.exe")
+    val outputDir = layout.buildDirectory.dir("dist")
+    commandLine(
+        "powershell",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        layout.projectDirectory.file("packaging/windows/package-exe.ps1").asFile.absolutePath,
+        "-Version",
+        appVersion,
+        "-SourceExe",
+        binaryFile.get().asFile.absolutePath,
+        "-OutputDir",
+        outputDir.get().asFile.absolutePath,
+    )
 }

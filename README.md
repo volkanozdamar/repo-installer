@@ -19,11 +19,37 @@ GitHub ve GitLab repolarının **son release**'lerini kontrol eden; mevcut işle
   - Kurulu uygulamalar `~/.release-installer/state.json` (Windows'ta `%LOCALAPPDATA%\ReleaseInstaller\state.json`) içinde izlenir ve diskteki varlığı doğrulanır.
   - Yeni sürüm tespit edildiğinde kullanıcıya `"<uygulama>" güncellensin mi? (eski -> yeni) [e/H]` diye sorar.
 
-## Derleme ve Test
+## Kurulum (Hazır Paketler — GitHub Releases)
+
+Her `main` güncellemesi veya `v*` etiketi (tag) sonrası [GitHub Releases](https://github.com/volkanozdamar/repo-installer/releases) altında kurulum dosyaları otomatik yayınlanır:
+
+- **macOS (Apple Silicon / Intel):** `release-installer-<sürüm>-macos-arm64.dmg` veya `release-installer-<sürüm>-macos-x64.dmg`
+  - `.dmg` dosyasını açıp `Release Installer.app` uygulamasını `Applications` klasörüne sürükleyin.
+  - Uygulamaya çift tıkladığınızda Terminal otomatik açılır ve etkileşimli menü başlar.
+  - Komut satırından doğrudan erişmek için isterseniz sembolik bağ oluşturabilirsiniz:
+    ```bash
+    ln -sf "/Applications/Release Installer.app/Contents/MacOS/release-installer" /usr/local/bin/release-installer
+    ```
+- **Windows (x64):**
+  - **Kurulum Sihirbazı:** `release-installer-<sürüm>-windows-x64-setup.exe` (Başlat Menüsü kısayolu ve otomatik `PATH` entegrasyonu ile kurar).
+  - **Portable:** `release-installer-<sürüm>-windows-x64-portable.exe` (kurulum gerektirmeden doğrudan çalışır).
+- **JVM (Platform bağımsız):** `release-installer-<sürüm>-all.jar`
+
+## Derleme, Paketleme ve Test
 
 ```bash
 # Testleri çalıştır (JVM + macOS native)
 ./gradlew jvmTest macosArm64Test
+
+# macOS .dmg kurulum paketleri üret (build/dist/ altına)
+./gradlew packageMacosArm64Dmg
+./gradlew packageMacosX64Dmg
+
+# Windows portable .exe üret (build/dist/ altına)
+./gradlew packageWindowsPortableExe
+
+# Windows Inno Setup kurulum sihirbazı .exe üret (Windows + Inno Setup 6 üzerinde)
+./gradlew packageWindowsSetupExe
 
 # JVM üzerinden doğrudan çalıştır
 ./gradlew runJvm

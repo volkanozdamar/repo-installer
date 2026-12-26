@@ -1,0 +1,190 @@
+name: Build & Publish Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "İsteğe bağlı sürüm (örn. 1.2.0; boş bırakılırsa otomatik artırılır)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'release' || startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  version:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine release version
+        id: resolve
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+
+          if [[ "${GITHUB_EVENT_NAME}" == "release" && -n "${RELEASE_TAG}" ]]; then
+            TAG="${RELEASE_TAG}"
+            VERSION="${TAG#v}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_VERSION}" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+            TAG="v${VERSION}"
+          else
+            BASE_VERSION="$(sed -nE 's/.*\?: "([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' build.gradle.kts | head -n 1)"
+            BASE_VERSION="${BASE_VERSION:-1.0.0}"
+            BASE_MM="$(echo "$BASE_VERSION" | awk -F. '{print $1"."$2}')"
+            BASE_PATCH="$(echo "$BASE_VERSION" | awk -F. '{print $3}')"
+
+            LATEST_PATCH="$(git tag -l "v${BASE_MM}.*" | sed -nE 's/^v[0-9]+\.[0-9]+\.([0-9]+)$/\1/p' | sort -n | tail -n 1 || true)"
+            if [[ -z "$LATEST_PATCH" ]]; then
+              VERSION="$BASE_VERSION"
+            elif (( BASE_PATCH > LATEST_PATCH )); then
+              VERSION="$BASE_VERSION"
+            else
+              VERSION="${BASE_MM}.$((LATEST_PATCH + 1))"
+            fi
+            TAG="v${VERSION}"
+          fi
+
+          echo "Resolved release version: $VERSION (tag: $TAG)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    name: Build macOS DMG & JVM JAR
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run tests (JVM + macOS ARM64)
+        run: ./gradlew jvmTest macosArm64Test
+
+      - name: Build macOS DMG installers (arm64 & x64) and JVM Fat JAR
+        run: |
+          chmod +x packaging/macos/package-dmg.sh
+          ./gradlew packageMacosArm64Dmg packageMacosX64Dmg jvmFatJar -PappVersion=${{ needs.version.outputs.version }}
+
+      - name: Upload macOS & JVM release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-and-jvm-assets
+          path: |
+            build/dist/*.dmg
+            build/libs/*-all.jar
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows EXE Installer
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and
+              -not (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y
+          }
+
+      - name: Run tests and build Windows native executable
+        run: .\gradlew.bat mingwX64Test linkReleaseExecutableMingwX64 -PappVersion=${{ needs.version.outputs.version }}
+
+      - name: Package Windows setup.exe and portable.exe
+        shell: pwsh
+        run: |
+          .\packaging\windows\package-exe.ps1 -Version "${{ needs.version.outputs.version }}"
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-assets
+          path: build/dist/*.exe
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [version, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          cd release-artifacts
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-artifacts/* --clobber
+          else
+            gh release create "$TAG" release-artifacts/* \
+              --target "$GITHUB_SHA" \
+              --title "Release Installer $TAG" \
+              --generate-notes
+          fi
